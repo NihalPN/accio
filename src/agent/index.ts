@@ -1,3 +1,9 @@
-// Reserved for the conversation agent and PII masking layer.
-// Implement against the contracts in src/core/contracts.ts.
-export {};
+export * from './telemetry';
+export * from './pii';
+export * from './language';
+export * from './address-parser';
+export * from './classifier';
+export * from './chat-auth';
+export * from './db-store';
+export * from './runner';
+export * from './jobs';
