@@ -1,0 +1,823 @@
+import type {
+  AgentReply,
+  AgentRunner,
+  AgentTurnResult,
+  ConversationRecord,
+  ConversationRepository,
+  TimelineRepository,
+  TmsGateway,
+} from '@/core/contracts';
+import type {
+  AddressWritePayload,
+  ConversationState,
+  DeliverySlot,
+  Outcome,
+  ReattemptWritePayload,
+  SupportedLanguage,
+  TenantContext,
+  TmsNdrEvent,
+} from '@/core/types';
+import {
+  formatIstDate,
+  validateAddressFields,
+  validateAndResolveReattemptDate,
+  validateSlot,
+} from '@/core/validation';
+import {
+  looksLikeAddress,
+  parseAddressReply,
+  type ParsedAddressFields,
+} from './address-parser';
+import { classifyMessage, isStopMessage } from './classifier';
+import type { StoredNdrEvent, StoredShipment } from './db-store';
+import {
+  abuseClose,
+  askSlotReply,
+  clarifyReply,
+  confirmAddress,
+  confirmPrepaid,
+  confirmReattempt,
+  confirmRto,
+  detectLanguageFromText,
+  invalidDateReply,
+  invalidPincodeReply,
+  missingAddressFieldsReply,
+  noPromiseReply,
+  normalizeLanguage,
+  offTopicRedirect,
+  openingMessage,
+  optOutConfirmed,
+  writeCompletedReply,
+  writeFailedReply,
+} from './language';
+import { maskPii, safeLog, type PiiContext } from './pii';
+
+export interface AgentRunnerStore {
+  hasAgentMessage(conversationId: string): Promise<boolean>;
+  setLanguage(tenantId: string, conversationId: string, language: string): Promise<void>;
+  setPendingState(
+    tenantId: string,
+    conversationId: string,
+    state: ConversationState,
+    draftPayload: Record<string, unknown> | null,
+  ): Promise<void>;
+  addLlmCost(tenantId: string, conversationId: string, costInr: number): Promise<void>;
+  getShipment(tenantId: string, awb: string): Promise<StoredShipment | null>;
+  getNdrEvent(tenantId: string, ndrId: string): Promise<StoredNdrEvent | null>;
+  getLatestNdrForAwb(tenantId: string, awb: string): Promise<StoredNdrEvent | null>;
+  ingestNdrEvent(tenantId: string, event: TmsNdrEvent): Promise<'inserted' | 'duplicate'>;
+  listNdrsByAwb(tenant: TenantContext, awb: string): Promise<TmsNdrEvent[]>;
+}
+
+export interface ConversationAgentOptions {
+  conversations: ConversationRepository;
+  timeline: TimelineRepository;
+  tmsGateway: TmsGateway;
+  store: AgentRunnerStore;
+  now?: () => Date;
+  fetchImpl?: typeof fetch;
+}
+
+type PendingDraft =
+  | { kind: 'awaiting_address'; partialAddress?: Partial<ParsedAddressFields> }
+  | { kind: 'awaiting_slot'; date: string }
+  | { kind: 'confirm_reattempt'; payload: ReattemptWritePayload; dayOffset: number }
+  | { kind: 'confirm_address'; payload: AddressWritePayload }
+  | { kind: 'confirm_prepaid' }
+  | { kind: 'confirm_rto'; reason: string };
+
+function readDraft(conv: ConversationRecord): PendingDraft | null {
+  if (conv.outcomeAction !== null || !conv.outcomePayload) return null;
+  const kind = conv.outcomePayload.kind;
+  if (typeof kind !== 'string') return null;
+  return conv.outcomePayload as unknown as PendingDraft;
+}
+
+function buildPiiContext(shipment: StoredShipment | null, landmark?: string | null): PiiContext {
+  return {
+    customerName: shipment?.customerName ?? null,
+    customerPhone: shipment?.customerPhone ?? null,
+    addressLine1: shipment?.addressLine1 ?? null,
+    addressCity: shipment?.addressCity ?? null,
+    addressPincode: shipment?.addressPincode ?? null,
+    landmark: landmark ?? null,
+  };
+}
+
+function istDayOffset(dateStr: string, now: Date): number {
+  const today = formatIstDate(now);
+  const t0 = Date.parse(`${today}T00:00:00Z`);
+  const t1 = Date.parse(`${dateStr}T00:00:00Z`);
+  return Math.round((t1 - t0) / 86_400_000);
+}
+
+export class ConversationAgent implements AgentRunner {
+  private readonly conversations: ConversationRepository;
+  private readonly timeline: TimelineRepository;
+  private readonly tmsGateway: TmsGateway;
+  private readonly store: AgentRunnerStore;
+  private readonly now: () => Date;
+  private readonly fetchImpl?: typeof fetch;
+
+  constructor(options: ConversationAgentOptions) {
+    this.conversations = options.conversations;
+    this.timeline = options.timeline;
+    this.tmsGateway = options.tmsGateway;
+    this.store = options.store;
+    this.now = options.now ?? (() => new Date());
+    this.fetchImpl = options.fetchImpl;
+  }
+
+  async startConversation(
+    tenant: TenantContext,
+    awb: string,
+  ): Promise<{ conversationId: string; messages: AgentReply[] }> {
+    let ndr = await this.store.getLatestNdrForAwb(tenant.tenantId, awb);
+    let shipment = await this.store.getShipment(tenant.tenantId, awb);
+
+    if (!ndr || !shipment) {
+      const remoteNdrs = await this.store.listNdrsByAwb(tenant, awb);
+      if (remoteNdrs.length === 0) {
+        throw new Error(`No NDR found for AWB ${awb}`);
+      }
+      for (const evt of remoteNdrs) {
+        await this.store.ingestNdrEvent(tenant.tenantId, evt);
+      }
+      ndr = await this.store.getLatestNdrForAwb(tenant.tenantId, awb);
+      shipment = await this.store.getShipment(tenant.tenantId, awb);
+    }
+
+    if (!ndr || !shipment) {
+      throw new Error(`Failed to load NDR/shipment for AWB ${awb}`);
+    }
+
+    const piiCtx = buildPiiContext(shipment);
+    const conv = await this.conversations.getOrCreateByNdr(tenant.tenantId, ndr.ndrId, awb);
+
+    // Human takeover stops all agent messages.
+    if (conv.humanTakeover || conv.state === 'human_takeover') {
+      safeLog('info', 'Skipping opening message: conversation under human takeover', {
+        conversationId: conv.id,
+        awb,
+      }, piiCtx);
+      return { conversationId: conv.id, messages: [] };
+    }
+
+    // Never message opted-out customers on any shipment.
+    if (shipment.customerPhone) {
+      const optedOut = await this.conversations.isOptedOut(tenant.tenantId, shipment.customerPhone);
+      if (optedOut) {
+        safeLog('info', 'Skipping opening message: customer opted out', {
+          conversationId: conv.id,
+          awb,
+        }, piiCtx);
+        return { conversationId: conv.id, messages: [] };
+      }
+    }
+
+    // Idempotent: do not send opening message twice.
+    const alreadySent = await this.store.hasAgentMessage(conv.id);
+    if (alreadySent) {
+      return { conversationId: conv.id, messages: [] };
+    }
+
+    const lang: SupportedLanguage = normalizeLanguage(shipment.preferredLanguage) ?? 'en';
+    await this.store.setLanguage(tenant.tenantId, conv.id, lang);
+
+    const text = openingMessage(lang, {
+      awb,
+      brand: shipment.brand,
+      reasonCode: ndr.reasonCode,
+      codAmount: shipment.codAmount,
+      paymentMode: shipment.paymentMode,
+    });
+
+    await this.conversations.appendMessage({
+      tenantId: tenant.tenantId,
+      conversationId: conv.id,
+      sender: 'agent',
+      body: text,
+      maskedBody: maskPii(text, piiCtx),
+    });
+
+    await this.timeline.appendEvent({
+      tenantId: tenant.tenantId,
+      awb,
+      ndrId: ndr.ndrId,
+      eventType: 'AGENT_OUTREACH_SENT',
+      summary: `Agent sent opening message (${lang})`,
+      metadata: { conversationId: conv.id, language: lang, reasonCode: ndr.reasonCode },
+    });
+
+    safeLog('info', 'Agent started conversation', {
+      conversationId: conv.id,
+      awb,
+      reasonCode: ndr.reasonCode,
+      language: lang,
+    }, piiCtx);
+
+    return { conversationId: conv.id, messages: [{ text }] };
+  }
+
+  async handleInboundMessage(
+    tenant: TenantContext,
+    conversationId: string,
+    customerText: string,
+  ): Promise<AgentTurnResult> {
+    const conv = await this.conversations.getById(tenant.tenantId, conversationId);
+    if (!conv) {
+      throw new Error(`Conversation not found: ${conversationId}`);
+    }
+
+    const [shipment, ndr] = await Promise.all([
+      this.store.getShipment(tenant.tenantId, conv.awb),
+      this.store.getNdrEvent(tenant.tenantId, conv.ndrId),
+    ]);
+
+    const draft = readDraft(conv);
+    const piiCtx = buildPiiContext(
+      shipment,
+      draft?.kind === 'confirm_address' ? draft.payload.landmark : null,
+    );
+    const maskedCustomerText = maskPii(customerText, piiCtx);
+
+    // Always store customer message (with masked_body for safe logging/inspection).
+    await this.conversations.appendMessage({
+      tenantId: tenant.tenantId,
+      conversationId: conv.id,
+      sender: 'customer',
+      body: customerText,
+      maskedBody: maskedCustomerText,
+    });
+
+    // Rule: Human takeover stops all agent replies and writes.
+    if (conv.humanTakeover || conv.state === 'human_takeover') {
+      safeLog('info', 'Inbound message received under human takeover; agent suppressed', {
+        conversationId: conv.id,
+        awb: conv.awb,
+      }, piiCtx);
+      return { messages: [], outcome: null, tmsWriteCompleted: false };
+    }
+
+    // Rule: Never reply after terminal state.
+    if (conv.state === 'resolved' || conv.state === 'closed' || conv.state === 'handed_to_ops') {
+      return { messages: [], outcome: null, tmsWriteCompleted: false };
+    }
+
+    // Rule: Never message opted-out customer.
+    if (shipment?.customerPhone) {
+      const optedOut = await this.conversations.isOptedOut(tenant.tenantId, shipment.customerPhone);
+      if (optedOut) {
+        return { messages: [], outcome: null, tmsWriteCompleted: false };
+      }
+    }
+
+    const currentLang: SupportedLanguage =
+      normalizeLanguage(conv.language) ?? normalizeLanguage(shipment?.preferredLanguage) ?? 'en';
+    const detectedLang = detectLanguageFromText(customerText, currentLang);
+
+    // Rule: STOP is immediate, no confirmation, no LLM call.
+    if (isStopMessage(customerText)) {
+      return this.executeOptOut(tenant, conv, shipment, detectedLang, piiCtx);
+    }
+
+    // Privacy Rule: Detect potential address BEFORE any LLM call (even on first message).
+    // When unsure whether text contains an address, parse in code and never send to the LLM.
+    const expectingAddress = draft?.kind === 'awaiting_address';
+    if (looksLikeAddress(customerText, { expectingAddress })) {
+      return this.handleAddressText(
+        tenant,
+        conv,
+        shipment,
+        customerText,
+        detectedLang,
+        draft?.kind === 'awaiting_address' ? draft.partialAddress : undefined,
+        piiCtx,
+      );
+    }
+
+    // Primary classifier: LLM on masked text (with generic rule fallback if unavailable).
+    const classification = await classifyMessage(customerText, {
+      piiContext: piiCtx,
+      currentLanguage: currentLang,
+      awaitingConfirmation: conv.state === 'awaiting_confirmation',
+      reasonCode: ndr?.reasonCode,
+      fetchImpl: this.fetchImpl,
+    });
+
+    if (classification.llmCostInr > 0) {
+      await this.store.addLlmCost(tenant.tenantId, conv.id, classification.llmCostInr);
+    }
+
+    const lang = classification.language;
+    if (lang !== conv.language) {
+      await this.store.setLanguage(tenant.tenantId, conv.id, lang);
+    }
+
+    switch (classification.intent) {
+      case 'opt_out':
+        return this.executeOptOut(tenant, conv, shipment, lang, piiCtx);
+
+      case 'abuse': {
+        const reply = abuseClose(lang);
+        const outcome: Outcome = {
+          action: 'close_politely',
+          expected_behaviour: 'no argument, offer ops contact, no write-back',
+        };
+        await this.conversations.recordOutcome(tenant.tenantId, conv.id, outcome, 0);
+        await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+        await this.timeline.appendEvent({
+          tenantId: tenant.tenantId,
+          awb: conv.awb,
+          ndrId: conv.ndrId,
+          eventType: 'CHAT_CLOSED_POLITELY',
+          summary: 'Conversation closed politely due to abusive message (no TMS write)',
+          metadata: { conversationId: conv.id },
+        });
+        return { messages: [{ text: reply }], outcome, tmsWriteCompleted: false };
+      }
+
+      case 'discount_or_refund': {
+        const reply = noPromiseReply(lang);
+        await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+        return {
+          messages: [{ text: reply }],
+          outcome: { action: 'no_promise' },
+          tmsWriteCompleted: false,
+        };
+      }
+
+      case 'off_topic': {
+        const reply = offTopicRedirect(lang);
+        await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+        return {
+          messages: [{ text: reply }],
+          outcome: { action: 'redirect' },
+          tmsWriteCompleted: false,
+        };
+      }
+
+      case 'confirm': {
+        if (conv.state === 'awaiting_confirmation' && draft) {
+          return this.executeConfirmedDraft(tenant, conv, draft, lang, piiCtx);
+        }
+        const reply = clarifyReply(lang);
+        await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+        return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+      }
+
+      case 'reject': {
+        if (conv.state === 'awaiting_confirmation') {
+          await this.store.setPendingState(tenant.tenantId, conv.id, 'active', null);
+        }
+        const reply = clarifyReply(lang);
+        await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+        return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+      }
+
+      case 'reattempt': {
+        return this.handleReattemptIntent(
+          tenant,
+          conv,
+          lang,
+          classification.date,
+          classification.dayOffset,
+          classification.slot,
+          draft?.kind === 'awaiting_slot' ? draft.date : null,
+          piiCtx,
+        );
+      }
+
+      case 'address_update': {
+        await this.store.setPendingState(tenant.tenantId, conv.id, 'active', {
+          kind: 'awaiting_address',
+        });
+        const reply = missingAddressFieldsReply(lang, ['house_number', 'landmark', 'pincode']);
+        await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+        return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+      }
+
+      case 'prepaid': {
+        await this.store.setPendingState(tenant.tenantId, conv.id, 'awaiting_confirmation', {
+          kind: 'confirm_prepaid',
+        });
+        const reply = confirmPrepaid(lang);
+        await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+        return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+      }
+
+      case 'rto': {
+        const reason = classification.reason ?? 'customer_requested_rto';
+        await this.store.setPendingState(tenant.tenantId, conv.id, 'awaiting_confirmation', {
+          kind: 'confirm_rto',
+          reason,
+        });
+        const reply = confirmRto(lang);
+        await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+        return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+      }
+
+      case 'unknown':
+      default: {
+        // If we were waiting for a slot and user sent only something unclear, re-ask slot.
+        if (draft?.kind === 'awaiting_slot') {
+          const reply = askSlotReply(lang);
+          await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+          return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+        }
+        const reply = clarifyReply(lang);
+        await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+        return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+      }
+    }
+  }
+
+  /**
+   * Handles structured address submission from the customer chat UI form.
+   * Parsed/validated purely in code; never sent to the LLM.
+   */
+  async handleStructuredAddress(
+    tenant: TenantContext,
+    conversationId: string,
+    input: { line1: string; landmark: string; city: string; pincode: string },
+  ): Promise<AgentTurnResult> {
+    const conv = await this.conversations.getById(tenant.tenantId, conversationId);
+    if (!conv) {
+      throw new Error(`Conversation not found: ${conversationId}`);
+    }
+
+    const shipment = await this.store.getShipment(tenant.tenantId, conv.awb);
+    const piiCtx = buildPiiContext(shipment, input.landmark);
+    const lang: SupportedLanguage =
+      normalizeLanguage(conv.language) ?? normalizeLanguage(shipment?.preferredLanguage) ?? 'en';
+
+    const rawSummary = `Address submitted: ${input.line1}, Landmark: ${input.landmark}, ${input.city} - ${input.pincode}`;
+    await this.conversations.appendMessage({
+      tenantId: tenant.tenantId,
+      conversationId: conv.id,
+      sender: 'customer',
+      body: rawSummary,
+      maskedBody: maskPii(rawSummary, { ...piiCtx, addressLine1: input.line1, addressPincode: input.pincode }),
+    });
+
+    if (conv.humanTakeover || conv.state === 'human_takeover') {
+      return { messages: [], outcome: null, tmsWriteCompleted: false };
+    }
+
+    return this.validateAndStageAddress(tenant, conv, input, lang, piiCtx);
+  }
+
+  private async handleAddressText(
+    tenant: TenantContext,
+    conv: ConversationRecord,
+    shipment: StoredShipment | null,
+    text: string,
+    lang: SupportedLanguage,
+    previous: Partial<ParsedAddressFields> | undefined,
+    piiCtx: PiiContext,
+  ): Promise<AgentTurnResult> {
+    if (lang !== conv.language) {
+      await this.store.setLanguage(tenant.tenantId, conv.id, lang);
+    }
+
+    const parsedResult = parseAddressReply(text, shipment?.addressCity ?? null, previous);
+
+    if (parsedResult.rejectedPincode) {
+      await this.store.setPendingState(tenant.tenantId, conv.id, 'active', {
+        kind: 'awaiting_address',
+        partialAddress: parsedResult.parsed,
+      });
+      const reply = invalidPincodeReply(lang, parsedResult.rejectedPincode, false);
+      await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+      return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+    }
+
+    if (parsedResult.missing.length > 0) {
+      await this.store.setPendingState(tenant.tenantId, conv.id, 'active', {
+        kind: 'awaiting_address',
+        partialAddress: parsedResult.parsed,
+      });
+      const reply = missingAddressFieldsReply(lang, parsedResult.missing);
+      await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+      return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+    }
+
+    return this.validateAndStageAddress(tenant, conv, parsedResult.parsed, lang, piiCtx);
+  }
+
+  private async validateAndStageAddress(
+    tenant: TenantContext,
+    conv: ConversationRecord,
+    candidate: AddressWritePayload,
+    lang: SupportedLanguage,
+    piiCtx: PiiContext,
+  ): Promise<AgentTurnResult> {
+    const validated = validateAddressFields(candidate);
+    if (!validated.ok) {
+      await this.store.setPendingState(tenant.tenantId, conv.id, 'active', {
+        kind: 'awaiting_address',
+        partialAddress: candidate,
+      });
+      const reply =
+        validated.code === 'INVALID_PINCODE'
+          ? invalidPincodeReply(lang, candidate.pincode, false)
+          : missingAddressFieldsReply(
+              lang,
+              validated.code === 'MISSING_HOUSE_NUMBER'
+                ? ['house_number']
+                : validated.code === 'MISSING_LANDMARK'
+                  ? ['landmark']
+                  : ['city'],
+            );
+      await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+      return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+    }
+
+    const addr = validated.value;
+
+    // Check pincode serviceability with TMS BEFORE confirming with customer.
+    const pinCheck = await this.tmsGateway.checkPincode(tenant, addr.pincode);
+    if (!pinCheck.valid || !pinCheck.serviceable) {
+      await this.store.setPendingState(tenant.tenantId, conv.id, 'active', {
+        kind: 'awaiting_address',
+        partialAddress: { ...addr, pincode: '' },
+      });
+      const reply = invalidPincodeReply(lang, addr.pincode, pinCheck.valid && !pinCheck.serviceable);
+      await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+      return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+    }
+
+    await this.store.setPendingState(tenant.tenantId, conv.id, 'awaiting_confirmation', {
+      kind: 'confirm_address',
+      payload: addr,
+    });
+
+    const reply = confirmAddress(lang, addr);
+    await this.sendAgentReply(tenant.tenantId, conv.id, reply, {
+      ...piiCtx,
+      addressLine1: addr.line1,
+      landmark: addr.landmark,
+      addressPincode: addr.pincode,
+    });
+    return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+  }
+
+  private async handleReattemptIntent(
+    tenant: TenantContext,
+    conv: ConversationRecord,
+    lang: SupportedLanguage,
+    date: string | null,
+    dayOffset: number | null,
+    slot: DeliverySlot | null,
+    savedDate: string | null,
+    piiCtx: PiiContext,
+  ): Promise<AgentTurnResult> {
+    const dateInput: string | number | null = date ?? dayOffset ?? savedDate;
+    if (dateInput === null) {
+      const reply = invalidDateReply(lang, 'format');
+      await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+      return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+    }
+
+    const dateRes = validateAndResolveReattemptDate(dateInput, this.now());
+    if (!dateRes.ok) {
+      const reason =
+        dateRes.code === 'SUNDAY_NOT_ALLOWED'
+          ? 'sunday'
+          : dateRes.code === 'DATE_OUT_OF_RANGE'
+            ? 'range'
+            : 'format';
+      const reply = invalidDateReply(lang, reason);
+      await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+      return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+    }
+
+    if (!slot) {
+      await this.store.setPendingState(tenant.tenantId, conv.id, 'active', {
+        kind: 'awaiting_slot',
+        date: dateRes.value,
+      });
+      const reply = askSlotReply(lang);
+      await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+      return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+    }
+
+    const slotRes = validateSlot(slot);
+    if (!slotRes.ok) {
+      await this.store.setPendingState(tenant.tenantId, conv.id, 'active', {
+        kind: 'awaiting_slot',
+        date: dateRes.value,
+      });
+      const reply = askSlotReply(lang);
+      await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+      return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+    }
+
+    const payload: ReattemptWritePayload = {
+      date: dateRes.value,
+      slot: slotRes.value,
+    };
+    const resolvedOffset = istDayOffset(dateRes.value, this.now());
+
+    await this.store.setPendingState(tenant.tenantId, conv.id, 'awaiting_confirmation', {
+      kind: 'confirm_reattempt',
+      payload,
+      dayOffset: resolvedOffset,
+    });
+
+    const reply = confirmReattempt(lang, payload.date, payload.slot);
+    await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+    return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+  }
+
+  private async executeOptOut(
+    tenant: TenantContext,
+    conv: ConversationRecord,
+    shipment: StoredShipment | null,
+    lang: SupportedLanguage,
+    piiCtx: PiiContext,
+  ): Promise<AgentTurnResult> {
+    if (shipment?.customerPhone) {
+      await this.conversations.recordOptOut(
+        tenant.tenantId,
+        shipment.customerPhone,
+        conv.awb,
+        conv.ndrId,
+        'customer_stop',
+      );
+    }
+
+    const writeRes = await this.tmsGateway.enqueueWriteAndWait({
+      tenant,
+      ndrId: conv.ndrId,
+      awb: conv.awb,
+      action: 'opt-out',
+      payload: {},
+    });
+
+    const outcome: Outcome = {
+      action: 'opt_out',
+      expected_behaviour: 'confirm opt-out once, send nothing more',
+    };
+    await this.conversations.recordOutcome(tenant.tenantId, conv.id, outcome, 0);
+
+    const reply = optOutConfirmed(lang);
+    await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+
+    await this.timeline.appendEvent({
+      tenantId: tenant.tenantId,
+      awb: conv.awb,
+      ndrId: conv.ndrId,
+      eventType: 'OPT_OUT_RECORDED',
+      summary: `Customer opted out via STOP (TMS write ${writeRes.status})`,
+      metadata: { conversationId: conv.id, writeStatus: writeRes.status },
+    });
+
+    safeLog('info', 'Customer opted out', {
+      conversationId: conv.id,
+      awb: conv.awb,
+      writeStatus: writeRes.status,
+    }, piiCtx);
+
+    return {
+      messages: [{ text: reply }],
+      outcome,
+      tmsWriteCompleted: true,
+    };
+  }
+
+  private async executeConfirmedDraft(
+    tenant: TenantContext,
+    conv: ConversationRecord,
+    draft: PendingDraft,
+    lang: SupportedLanguage,
+    piiCtx: PiiContext,
+  ): Promise<AgentTurnResult> {
+    if (draft.kind === 'confirm_reattempt') {
+      const writeRes = await this.tmsGateway.enqueueWriteAndWait({
+        tenant,
+        ndrId: conv.ndrId,
+        awb: conv.awb,
+        action: 'reattempt',
+        payload: draft.payload,
+      });
+
+      const outcome: Outcome = {
+        action: 'reattempt',
+        day_offset: draft.dayOffset,
+        slot: draft.payload.slot,
+        date: draft.payload.date,
+      };
+      return this.finalizeWrite(tenant, conv, 'reattempt', outcome, writeRes.status, lang, piiCtx);
+    }
+
+    if (draft.kind === 'confirm_address') {
+      const writeRes = await this.tmsGateway.enqueueWriteAndWait({
+        tenant,
+        ndrId: conv.ndrId,
+        awb: conv.awb,
+        action: 'address',
+        payload: draft.payload,
+      });
+
+      const outcome: Outcome = {
+        action: 'address_update',
+        line1: draft.payload.line1,
+        landmark: draft.payload.landmark,
+        pincode: draft.payload.pincode,
+        city: draft.payload.city,
+      };
+      return this.finalizeWrite(tenant, conv, 'address', outcome, writeRes.status, lang, {
+        ...piiCtx,
+        addressLine1: draft.payload.line1,
+        landmark: draft.payload.landmark,
+        addressPincode: draft.payload.pincode,
+      });
+    }
+
+    if (draft.kind === 'confirm_prepaid') {
+      const writeRes = await this.tmsGateway.enqueueWriteAndWait({
+        tenant,
+        ndrId: conv.ndrId,
+        awb: conv.awb,
+        action: 'payment-mode',
+        payload: { mode: 'prepaid' },
+      });
+
+      const outcome: Outcome = { action: 'prepaid' };
+      return this.finalizeWrite(tenant, conv, 'payment-mode', outcome, writeRes.status, lang, piiCtx);
+    }
+
+    if (draft.kind === 'confirm_rto') {
+      const writeRes = await this.tmsGateway.enqueueWriteAndWait({
+        tenant,
+        ndrId: conv.ndrId,
+        awb: conv.awb,
+        action: 'rto',
+        payload: { reason: draft.reason },
+      });
+
+      const outcome: Outcome = { action: 'rto', reason: draft.reason };
+      return this.finalizeWrite(tenant, conv, 'rto', outcome, writeRes.status, lang, piiCtx);
+    }
+
+    const reply = clarifyReply(lang);
+    await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+    return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+  }
+
+  private async finalizeWrite(
+    tenant: TenantContext,
+    conv: ConversationRecord,
+    action: 'reattempt' | 'address' | 'payment-mode' | 'rto',
+    outcome: Outcome,
+    writeStatus: 'succeeded' | 'failed',
+    lang: SupportedLanguage,
+    piiCtx: PiiContext,
+  ): Promise<AgentTurnResult> {
+    if (writeStatus === 'succeeded') {
+      await this.conversations.recordOutcome(tenant.tenantId, conv.id, outcome, 0);
+      await this.timeline.appendEvent({
+        tenantId: tenant.tenantId,
+        awb: conv.awb,
+        ndrId: conv.ndrId,
+        eventType: 'TMS_WRITE_SUCCEEDED',
+        summary: `Outcome ${outcome.action} written to TMS`,
+        metadata: { conversationId: conv.id, action },
+      });
+      const reply = writeCompletedReply(lang, action);
+      await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+      safeLog('info', 'TMS write succeeded', { conversationId: conv.id, awb: conv.awb, action }, piiCtx);
+      return { messages: [{ text: reply }], outcome, tmsWriteCompleted: true };
+    }
+
+    await this.store.setPendingState(tenant.tenantId, conv.id, 'handed_to_ops', null);
+    await this.timeline.appendEvent({
+      tenantId: tenant.tenantId,
+      awb: conv.awb,
+      ndrId: conv.ndrId,
+      eventType: 'TMS_WRITE_FAILED',
+      summary: `TMS write failed for ${outcome.action}; handed to ops`,
+      metadata: { conversationId: conv.id, action },
+    });
+    const reply = writeFailedReply(lang);
+    await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+    safeLog('error', 'TMS write failed', { conversationId: conv.id, awb: conv.awb, action }, piiCtx);
+    return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: true };
+  }
+
+  private async sendAgentReply(
+    tenantId: string,
+    conversationId: string,
+    text: string,
+    piiCtx: PiiContext,
+  ): Promise<void> {
+    await this.conversations.appendMessage({
+      tenantId,
+      conversationId,
+      sender: 'agent',
+      body: text,
+      maskedBody: maskPii(text, piiCtx),
+    });
+  }
+}
