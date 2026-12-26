@@ -31,6 +31,7 @@ export function ConsoleApp() {
   const [loadingList, setLoadingList] = useState(true);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [actionPending, setActionPending] = useState(false);
+  const [startingDemo, setStartingDemo] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -212,6 +213,39 @@ export function ConsoleApp() {
     }
   }
 
+  async function handleStartDemoChat() {
+    setStartingDemo(true);
+    setGlobalError(null);
+    try {
+      const res = await fetch('/api/console/demo-chat', { method: 'POST' });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = (await res.json()) as {
+        conversation_id?: string;
+        chat_url?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.chat_url) {
+        setGlobalError(data.error ?? 'Failed to start demo chat');
+        return;
+      }
+      if (data.conversation_id) {
+        setSelectedId(data.conversation_id);
+      }
+      await refreshAll();
+      const popup = window.open(data.chat_url, '_blank', 'noopener,noreferrer');
+      if (!popup) {
+        router.push(data.chat_url);
+      }
+    } catch {
+      setGlobalError('Network error while starting demo chat');
+    } finally {
+      setStartingDemo(false);
+    }
+  }
+
   async function handleLogout() {
     await fetch('/api/console/auth/logout', { method: 'POST' });
     router.replace('/console/login');
@@ -239,6 +273,14 @@ export function ConsoleApp() {
           {dataSource === 'seeded_dev' && (
             <span className="source-pill source-pill-dev">● Seeded Dev Data</span>
           )}
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => void handleStartDemoChat()}
+            disabled={startingDemo}
+          >
+            {startingDemo ? 'Starting demo…' : 'Start demo chat'}
+          </button>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
