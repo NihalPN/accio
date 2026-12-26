@@ -33,7 +33,7 @@ export async function startChatsForOpenNdrs(
     store: JobsStore;
     startConversation: (tenant: TenantContext, awb: string) => Promise<{ conversationId: string; messages: Array<{ text: string }> }>;
   },
-  limit = 50,
+  limit = 5,
 ): Promise<number> {
   const pending = await deps.store.listOpenNdrsWithoutConversation(tenant.tenantId, limit);
   let started = 0;

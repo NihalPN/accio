@@ -58,7 +58,10 @@ export class PostgresTenantRepository {
       `INSERT INTO tenants (id, name, api_key_hash, api_key_encrypted)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (id) DO UPDATE
-       SET name = COALESCE(EXCLUDED.name, tenants.name),
+       SET name = CASE
+             WHEN tenants.name = 'eval' THEN 'eval'
+             ELSE COALESCE(EXCLUDED.name, tenants.name)
+           END,
            api_key_hash = EXCLUDED.api_key_hash,
            api_key_encrypted = EXCLUDED.api_key_encrypted,
            updated_at = NOW()`,

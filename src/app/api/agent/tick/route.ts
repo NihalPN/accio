@@ -56,25 +56,39 @@ export async function POST(req: Request) {
     const defaultApiKey = process.env.TMS_API_KEY?.trim();
     if (defaultApiKey) {
       const tenant = await ensureTenantForApiKey(defaultApiKey, 'default');
-      const agent = createConversationAgent();
+      const isEvalTenant = await runtime.db.isEvalTenant(tenant.tenantId);
 
-      if (body.poll) {
-        const summary = await runtime.poller.pollTenant(tenant);
-        polled = summary.insertedCount;
+      // Never poll or auto-message keys added through eval hooks.
+      if (!isEvalTenant) {
+        const agent = createConversationAgent();
+
+        if (body.poll) {
+          const summary = await runtime.poller.pollTenant(tenant);
+          polled = summary.insertedCount;
+        }
+
+        const autoStartEnabled = process.env.AUTO_START_CHATS === 'true';
+        if (autoStartEnabled) {
+          const rawLimit = Number(process.env.AUTO_START_MAX_PER_TICK ?? '5');
+          const cap = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(20, Math.floor(rawLimit)) : 5;
+          startedConversations = await startChatsForOpenNdrs(
+            tenant,
+            {
+              store: runtime.db,
+              startConversation: (t, awb) => agent.startConversation(t, awb),
+            },
+            cap,
+          );
+        }
+
+        const reminderSummary = await processSingleRemindersAndHandoffs(tenant, {
+          store: runtime.db,
+          conversations: runtime.conversations,
+          timeline: runtime.timeline,
+        });
+        remindersSent = reminderSummary.remindersSent;
+        handedToOps = reminderSummary.handedToOps;
       }
-
-      startedConversations = await startChatsForOpenNdrs(tenant, {
-        store: runtime.db,
-        startConversation: (t, awb) => agent.startConversation(t, awb),
-      });
-
-      const reminderSummary = await processSingleRemindersAndHandoffs(tenant, {
-        store: runtime.db,
-        conversations: runtime.conversations,
-        timeline: runtime.timeline,
-      });
-      remindersSent = reminderSummary.remindersSent;
-      handedToOps = reminderSummary.handedToOps;
     }
 
     return NextResponse.json({

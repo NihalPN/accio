@@ -27,7 +27,7 @@ export async function POST(req: Request) {
   try {
     const tenant = await ensureTenantForApiKey(tmsApiKey, 'eval');
     const agent = createConversationAgent();
-    const result = await agent.startConversation(tenant, awb);
+    const result = await agent.startConversation(tenant, awb, { freshForEval: true });
 
     return NextResponse.json({
       conversation_id: result.conversationId,

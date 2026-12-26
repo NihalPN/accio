@@ -12,11 +12,12 @@ export interface PiiContext {
 
 const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 // Matches Indian mobile numbers with optional +91/91/0 prefix and spaces/hyphens.
-const INDIAN_PHONE_RE = /(?<!\d)(?:\+?91[\s\-]?|0)?[6-9]\d{4}[\s\-]?\d{5}(?!\d)/g;
+// Uses alphanumeric boundaries so digits embedded in AWB/NDR IDs are not masked.
+const INDIAN_PHONE_RE = /(?<![A-Za-z0-9])(?:\+?91[\s\-]?|0)?[6-9]\d{4}[\s\-]?\d{5}(?![A-Za-z0-9])/g;
 // Generic fallback for any 10-12 digit phone-like sequence separated by spaces/dashes.
-const GENERIC_PHONE_RE = /(?<!\d)(?:\+?\d[\s\-]?){10,12}(?!\d)/g;
-// Indian 6-digit pincode standalone.
-const PINCODE_RE = /(?<!\d)[1-9]\d{5}(?!\d)/g;
+const GENERIC_PHONE_RE = /(?<![A-Za-z0-9])(?:\+?\d[\s\-]?){10,12}(?![A-Za-z0-9])/g;
+// Indian 6-digit pincode standalone (must not match digits embedded inside AWB/NDR IDs).
+const PINCODE_RE = /(?<![A-Za-z0-9])[1-9]\d{5}(?![A-Za-z0-9])/g;
 
 const SENSITIVE_KEY_RE = /(api[_-]?key|secret|token|authorization|password|phone|mobile|address|line1|landmark|customer[_-]?name)/i;
 

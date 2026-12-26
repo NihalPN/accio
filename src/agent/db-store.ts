@@ -150,6 +150,33 @@ export class AgentDbStore {
     return decryptApiKey(res.rows[0].api_key_encrypted as string);
   }
 
+  async isEvalTenant(tenantId: string): Promise<boolean> {
+    const res = await this.pool.query(
+      `SELECT name FROM tenants WHERE id = $1 LIMIT 1`,
+      [tenantId],
+    );
+    return res.rows[0]?.name === 'eval';
+  }
+
+  async resetConversationForEval(tenantId: string, conversationId: string): Promise<void> {
+    await this.pool.query(
+      `DELETE FROM messages WHERE tenant_id = $1 AND conversation_id = $2`,
+      [tenantId, conversationId],
+    );
+    await this.pool.query(
+      `UPDATE conversations
+       SET state = 'active',
+           human_takeover = FALSE,
+           reminder_sent = FALSE,
+           outcome_action = NULL,
+           outcome_payload = NULL,
+           resolved_at = NULL,
+           updated_at = NOW()
+       WHERE tenant_id = $1 AND id = $2`,
+      [tenantId, conversationId],
+    );
+  }
+
   async listMessages(conversationId: string): Promise<StoredMessage[]> {
     const res = await this.pool.query(
       `SELECT * FROM messages WHERE conversation_id = $1 ORDER BY created_at ASC`,

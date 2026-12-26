@@ -54,6 +54,7 @@ import { maskPii, safeLog, type PiiContext } from './pii';
 
 export interface AgentRunnerStore {
   hasAgentMessage(conversationId: string): Promise<boolean>;
+  resetConversationForEval?(tenantId: string, conversationId: string): Promise<void>;
   setLanguage(tenantId: string, conversationId: string, language: string): Promise<void>;
   setPendingState(
     tenantId: string,
@@ -131,6 +132,7 @@ export class ConversationAgent implements AgentRunner {
   async startConversation(
     tenant: TenantContext,
     awb: string,
+    opts?: { freshForEval?: boolean },
   ): Promise<{ conversationId: string; messages: AgentReply[] }> {
     let ndr = await this.store.getLatestNdrForAwb(tenant.tenantId, awb);
     let shipment = await this.store.getShipment(tenant.tenantId, awb);
@@ -175,10 +177,14 @@ export class ConversationAgent implements AgentRunner {
       }
     }
 
-    // Idempotent: do not send opening message twice.
+    // Idempotent for normal chats; for repeat eval starts, reset into a clean usable conversation.
     const alreadySent = await this.store.hasAgentMessage(conv.id);
     if (alreadySent) {
-      return { conversationId: conv.id, messages: [] };
+      if (opts?.freshForEval && this.store.resetConversationForEval) {
+        await this.store.resetConversationForEval(tenant.tenantId, conv.id);
+      } else {
+        return { conversationId: conv.id, messages: [] };
+      }
     }
 
     const lang: SupportedLanguage = normalizeLanguage(shipment.preferredLanguage) ?? 'en';
