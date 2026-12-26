@@ -34,6 +34,8 @@ export interface ClassifyOptions {
   reasonCode?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /** Upper bound on total retry wait (ms) so eval hooks never hang. Defaults to 12_000. */
+  maxTotalWaitMs?: number;
 }
 
 const STOP_RE =
@@ -192,7 +194,7 @@ export function fallbackClassify(
     return { intent: 'discount_or_refund', language, dayOffset: null, date: null, slot: null, reason: null, llmCostInr: 0, usedLlm: false };
   }
 
-  if (/\b(prepaid|online|upi|pay\s+online|payment\s+link)\b/i.test(lower) || /(ऑनलाइन|भुगतान|ஆன்லைன்)/.test(trimmed)) {
+  if (/\b(prepaid|online|upi|pay\s+online|payment\s+link|cash\s+nahi|no\s+cash)\b/i.test(lower) || /(ऑनलाइन|ऑनलाईन|भुगतान|प्रीपेड|यूपीआई|नकद\s+नहीं|कैश\s+नहीं|ஆன்லைன்|ஆன்லைனில்|இணைய\s*வழி)/.test(trimmed)) {
     return { intent: 'prepaid', language, dayOffset: null, date: null, slot: null, reason: null, llmCostInr: 0, usedLlm: false };
   }
 
@@ -237,7 +239,7 @@ function extractGenericSlot(text: string): DeliverySlot | null {
 
 function extractGenericDayOffset(text: string): number | null {
   const lower = text.toLowerCase();
-  if (/\b(day\s+after\s+tomorrow|parso)\b/i.test(lower) || /(परसों|நாளை\s*மறுநாள்)/.test(text)) return 2;
+  if (/\b(day\s+after\s+tomorrow|parso|parson|2\s*days?\s*(?:later|after|from\s+now))\b/i.test(lower) || /(परसों|परसो|நாளை\s*மறுநாள்|மறுநாள்)/.test(text)) return 2;
   if (/\b(tomorrow|kal)\b/i.test(lower) || /(कल|நாளை)/.test(text)) return 1;
   if (/\b(today|aaj)\b/i.test(lower) || /(आज|இன்று)/.test(text)) return 0;
   return null;
@@ -290,70 +292,119 @@ export async function classifyMessage(
   });
 
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 10_000);
+  const maxRetries = 4;
+  const maxTotalWaitMs = opts.maxTotalWaitMs ?? 12_000;
+  let waitedMs = 0;
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-  try {
-    const res = await fetchImpl(cfg.apiUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${cfg.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: cfg.model,
-        temperature: 0,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'user', content: userPrompt },
-        ],
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 15_000);
 
-    if (!res.ok) {
-      safeLog('warn', 'LLM classification failed; using fallback rules', { status: res.status }, opts.piiContext);
+    try {
+      const res = await fetchImpl(cfg.apiUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cfg.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: cfg.model,
+          temperature: 0,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: SYSTEM_PROMPT },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      if (res.status === 429 || res.status >= 500) {
+        const remainingWaitMs = maxTotalWaitMs - waitedMs;
+        if (attempt < maxRetries && remainingWaitMs > 0) {
+          const retryAfter = res.headers.get('retry-after');
+          const parsedSec = retryAfter ? Number(retryAfter.trim()) : NaN;
+          const desiredWaitMs =
+            Number.isFinite(parsedSec) && parsedSec >= 0
+              ? Math.ceil(parsedSec * 1000)
+              : 1000 * 2 ** attempt;
+          const waitMs = Math.min(remainingWaitMs, desiredWaitMs);
+          safeLog(
+            'warn',
+            'LLM rate limited or server error; retrying',
+            { status: res.status, attempt: attempt + 1, waitMs },
+            opts.piiContext,
+          );
+          await sleep(waitMs);
+          waitedMs += waitMs;
+          continue;
+        }
+        safeLog(
+          'warn',
+          'LLM classification failed after retries; using fallback rules',
+          { status: res.status },
+          opts.piiContext,
+        );
+        return fallbackClassify(text, opts);
+      }
+
+      if (!res.ok) {
+        safeLog('warn', 'LLM classification failed; using fallback rules', { status: res.status }, opts.piiContext);
+        return fallbackClassify(text, opts);
+      }
+
+      const body = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+
+      const content = body.choices?.[0]?.message?.content;
+      if (!content) {
+        safeLog('warn', 'LLM returned empty content; using fallback rules', undefined, opts.piiContext);
+        return fallbackClassify(text, opts);
+      }
+
+      const parsed = parseLlmJson(content, fallbackLang);
+      if (!parsed) {
+        safeLog('warn', 'LLM returned invalid JSON; using fallback rules', undefined, opts.piiContext);
+        return fallbackClassify(text, opts);
+      }
+
+      const cost = estimateCostInr(
+        body.usage?.prompt_tokens ?? 0,
+        body.usage?.completion_tokens ?? 0,
+        cfg,
+      );
+
+      return {
+        ...parsed,
+        llmCostInr: cost,
+        usedLlm: true,
+      };
+    } catch (err) {
+      clearTimeout(timer);
+      if (attempt < maxRetries) {
+        const waitMs = Math.min(10_000, 750 * 2 ** attempt);
+        safeLog(
+          'warn',
+          'LLM request error; retrying',
+          { attempt: attempt + 1, waitMs, error: err instanceof Error ? err.message : String(err) },
+          opts.piiContext,
+        );
+        await sleep(waitMs);
+        continue;
+      }
+      safeLog(
+        'warn',
+        'LLM classification request error; using fallback rules',
+        { error: err instanceof Error ? err.message : String(err) },
+        opts.piiContext,
+      );
       return fallbackClassify(text, opts);
     }
-
-    const body = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
-    };
-
-    const content = body.choices?.[0]?.message?.content;
-    if (!content) {
-      safeLog('warn', 'LLM returned empty content; using fallback rules', undefined, opts.piiContext);
-      return fallbackClassify(text, opts);
-    }
-
-    const parsed = parseLlmJson(content, fallbackLang);
-    if (!parsed) {
-      safeLog('warn', 'LLM returned invalid JSON; using fallback rules', undefined, opts.piiContext);
-      return fallbackClassify(text, opts);
-    }
-
-    const cost = estimateCostInr(
-      body.usage?.prompt_tokens ?? 0,
-      body.usage?.completion_tokens ?? 0,
-      cfg,
-    );
-
-    return {
-      ...parsed,
-      llmCostInr: cost,
-      usedLlm: true,
-    };
-  } catch (err) {
-    clearTimeout(timer);
-    safeLog(
-      'warn',
-      'LLM classification request error; using fallback rules',
-      { error: err instanceof Error ? err.message : String(err) },
-      opts.piiContext,
-    );
-    return fallbackClassify(text, opts);
   }
+
+  return fallbackClassify(text, opts);
 }

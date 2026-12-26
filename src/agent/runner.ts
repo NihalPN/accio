@@ -112,6 +112,15 @@ function istDayOffset(dateStr: string, now: Date): number {
   return Math.round((t1 - t0) / 86_400_000);
 }
 
+const SHORT_CONFIRM_RE =
+  /^\s*(?:yes|yeah|yep|yup|ok|okay|sure|confirm(?:ed)?|correct|haan|ha|ji|hanji|sahi|theek|thik|done|go\s+ahead|हाँ|हा|जी|सही|ठीक|ஆம்|சரி|ஆமா|ஆமாம்)(?:[\s,।.!]+(?:yes|correct|confirm(?:ed)?|sahi|hai|theek|thik|ji|please|ok|okay|haan|सही|है|ठीक|சரி|ஆம்|ஆமா))*[\s।.!]*$/i;
+
+function isShortConfirmation(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 48) return false;
+  return SHORT_CONFIRM_RE.test(trimmed);
+}
+
 export class ConversationAgent implements AgentRunner {
   private readonly conversations: ConversationRepository;
   private readonly timeline: TimelineRepository;
@@ -285,6 +294,11 @@ export class ConversationAgent implements AgentRunner {
     // Rule: STOP is immediate, no confirmation, no LLM call.
     if (isStopMessage(customerText)) {
       return this.executeOptOut(tenant, conv, shipment, detectedLang, piiCtx);
+    }
+
+    // Short affirmative replies in awaiting_confirmation confirm deterministically across languages.
+    if (conv.state === 'awaiting_confirmation' && draft && isShortConfirmation(customerText)) {
+      return this.executeConfirmedDraft(tenant, conv, draft, detectedLang, piiCtx);
     }
 
     // Privacy Rule: Detect potential address BEFORE any LLM call (even on first message).

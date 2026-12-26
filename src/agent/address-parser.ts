@@ -21,10 +21,10 @@ const PINCODE_ANY_DIGITS_RE = /(?<!\d)(\d{5,7})(?!\d)/;
 // Conservative marker list: if ANY of these appear in a customer message,
 // we treat it as potentially containing an address and NEVER send it to the LLM.
 const ADDRESS_MARKER_RE =
-  /\b(flat|house|h\.?\s*no|plot|bldg|building|apt|apartment|floor|flr|door|street|road|rd|lane|cross|main|sector|sec|nagar|colony|extension|extn|layout|vihar|enclave|residency|tower|block|ward|gali|mohalla|marg|chowk|address|addr|pata|ghar|makaan|near|opp|opposite|behind|beside|landmark|ke\s+paas|ke\s+samne|ke\s+piche|pin\s*code|pincode|pin)\b/i;
+  /\b(flat|house|h\.?\s*no|plot|bldg|building|apt|apartment|floor|flr|door|street|road|rd|lane|cross|main\s+(?:road|rd|street|st|lane|cross|marg|bazaar|market|gate|chowk|colony|nagar)|sector|sec|nagar|colony|extension|extn|layout|vihar|enclave|residency|tower|block|ward|gali|mohalla|marg|chowk|address|addr|pata|makaan|near|opp|opposite|behind|beside|landmark|ke\s+paas|ke\s+samne|ke\s+piche|pin\s*code|pincode|pin)\b/i;
 
 const INDIC_ADDRESS_MARKER_RE =
-  /(पता|घर|मकान|गली|सेक्टर|नगर|कॉलोनी|के\s*पास|के\s*सामने|पिन\s*कोड|பின்கோடு|முகவரி|வீடு|தெரு|நகர்|அருகில்)/;
+  /(पता|मकान|गली|सेक्टर|नगर|कॉलोनी|के\s*पास|के\s*सामने|पिन\s*कोड|பின்கோடு|முகவரி|தெரு|நகர்|அருகில்)/;
 
 const HOUSE_NO_COMMA_RE = /(?:^|[\s:])([A-Za-z]-?\d{1,4}[A-Za-z]?|\d{1,4}\/\d{1,4}[A-Za-z]?)\s*,/;
 
