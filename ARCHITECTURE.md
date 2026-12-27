@@ -20,7 +20,7 @@ Chats start only when `AUTO_START_CHATS=true`. The default cap is 80 new chats p
 
 `POST /api/chat/{id}/messages` checks a signed chat token. `POST /api/eval/conversations/{id}/messages` is registered only when `EVAL_HOOKS_ENABLED=true`. Both wait until `enqueueWriteAndWait` finishes.
 
-STOP is matched in code and does not call the model. A likely address is parsed in code and does not call the model. Other text is masked, then classified. If `LLM_API_KEY` is missing or the call fails, `fallbackClassify` is used.
+STOP is matched in code and does not call the model. A likely address is parsed in code and does not call the model. Other text is masked, then classified. If `LLM_API_KEY` is missing, `fallbackClassify` is used. On a timeout or a 429, only narrow rules apply: a named date and slot, a Sunday rejection, discount, off-topic, and abuse. Anything else asks again. A reattempt from those rules is still confirmed before the write. STOP is the only write that does not wait for confirmation.
 
 A reattempt, address change, prepaid switch, or RTO is stored as a pending draft and confirmed before the write. Abuse closes the chat. A discount request is refused. An off-topic message is steered back to the delivery. One reminder is sent from the tick. A second silence hands the chat to ops with outcome `no_reply` and no TMS write.
 
