@@ -26,7 +26,7 @@ Phone numbers, names, and addresses are masked before every model call and log l
 
 `npx vitest run` passed 34 tests and skipped `tests/pg-integration.test.ts`, because Vitest does not load `.env`. That file passed when `DATABASE_URL` was set.
 
-The 300-case harness calls this agent only if `EVAL_BASE_URL` is set. Otherwise it scores `MinimalStubEvalClient` and labels the run as stub results, not agent accuracy. The stub scored 271 of 300. Failures were 12 address updates, 4 polite closes, 3 prepaid switches, and 10 RTO writes. A local check of `fallbackClassify` matched 265 of 279 non-empty first turns. Redirect matched 4 of 18, because `today`, `aaj`, and `இன்று` are treated as a delivery day before the off-topic check.
+The 300-case harness calls this agent only if `EVAL_BASE_URL` is set. Otherwise it scores `MinimalStubEvalClient` and labels the run as stub results, not agent accuracy. The stub scored 271 of 300. Failures were 12 address updates, 4 polite closes, 3 prepaid switches, and 10 RTO writes. `fallbackClassify` checks abuse, off-topic, and discount before `today`, `aaj`, and `இன்று`. A switched-off phone plus a slot stays a reattempt. The earlier local check missed 14 of 18 redirect turns for that order bug.
 
 Live TMS and live Gemini were not run against the 300 cases.
 

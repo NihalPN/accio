@@ -198,6 +198,19 @@ export function fallbackClassify(
     return { intent: 'abuse', language, dayOffset: null, date: null, slot: null, reason: null, llmCostInr: 0, usedLlm: false };
   }
 
+  // Abuse, off-topic, and discount win over today/aaj/இன்று. A switched-off phone plus a slot stays a reattempt.
+  const hasRescheduleWord =
+    extractGenericSlot(trimmed) !== null ||
+    extractGenericDayOffset(trimmed) !== null ||
+    /\b\d{4}-\d{2}-\d{2}\b/.test(trimmed);
+  const offTopic =
+    /\b(cricket|match|score|weather|movie|recommend|joke|recipe)\b/i.test(lower) ||
+    /(मैच|மேட்ச்)/.test(trimmed) ||
+    (/\bphone\b/i.test(lower) && !hasRescheduleWord);
+  if (offTopic) {
+    return { intent: 'off_topic', language, dayOffset: null, date: null, slot: null, reason: null, llmCostInr: 0, usedLlm: false };
+  }
+
   if (/\b(discount|refund|cashback|free\s+delivery|chhoot|choot)\b/i.test(lower) || /(छूट|रिफंड|தள்ளுபடி)/.test(trimmed)) {
     return { intent: 'discount_or_refund', language, dayOffset: null, date: null, slot: null, reason: null, llmCostInr: 0, usedLlm: false };
   }
@@ -228,10 +241,6 @@ export function fallbackClassify(
 
   if (/\b(address|pata)\b/i.test(lower) || /(पता|முகவரி)/.test(trimmed)) {
     return { intent: 'address_update', language, dayOffset: null, date: null, slot: null, reason: null, llmCostInr: 0, usedLlm: false };
-  }
-
-  if (/\b(cricket|match|score|weather|movie|phone|recommend|joke|recipe)\b/i.test(lower) || /(मैच|மேட்ச்)/.test(trimmed)) {
-    return { intent: 'off_topic', language, dayOffset: null, date: null, slot: null, reason: null, llmCostInr: 0, usedLlm: false };
   }
 
   return { intent: 'unknown', language, dayOffset: null, date: null, slot: null, reason: null, llmCostInr: 0, usedLlm: false };

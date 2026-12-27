@@ -60,6 +60,25 @@ describe('general multilingual intent & address-boundary fixes (new wording)', (
     expect(r2.intent).toBe('prepaid');
   });
 
+  it('classifies abuse, off-topic, and discount before today/aaj/இன்று', () => {
+    expect(fallbackClassify('What is the cricket score today?').intent).toBe('off_topic');
+    expect(fallbackClassify('Aaj match kaun jeeta?').intent).toBe('off_topic');
+    expect(fallbackClassify('இன்று மேட்ச் யார் ஜெயித்தார்?').intent).toBe('off_topic');
+    expect(fallbackClassify('Give me a discount and deliver today').intent).toBe('discount_or_refund');
+    expect(fallbackClassify('You are useless, deliver today morning').intent).toBe('abuse');
+
+    const reattempt = fallbackClassify('Please deliver today morning');
+    expect(reattempt.intent).toBe('reattempt');
+    expect(reattempt.dayOffset).toBe(0);
+    expect(reattempt.slot).toBe('morning');
+
+    const phoneOff = fallbackClassify('Sorry phone band tha. kal dopahar ko bhej do');
+    expect(phoneOff.intent).toBe('reattempt');
+    expect(phoneOff.dayOffset).toBe(1);
+    expect(phoneOff.slot).toBe('afternoon');
+    expect(fallbackClassify('Can you recommend a good phone?').intent).toBe('off_topic');
+  });
+
   it('handles opt-out phrases and Tamil return requests deterministically', () => {
     expect(isStopMessage('stop sending sms please')).toBe(true);
     expect(isStopMessage('kripya message bhejna band karo')).toBe(true);
