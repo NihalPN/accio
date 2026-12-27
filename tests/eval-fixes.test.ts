@@ -1,16 +1,38 @@
 import { describe, expect, it } from 'vitest';
 import { looksLikeAddress } from '@/agent/address-parser';
-import { fallbackClassify } from '@/agent/classifier';
+import { fallbackClassify, isStopMessage } from '@/agent/classifier';
 
 describe('general multilingual intent & address-boundary fixes (new wording)', () => {
   it('does not treat conversational "at home" messages as address updates', () => {
     expect(looksLikeAddress('Main ghar par nahi tha, parson shaam ko aa jao')).toBe(false);
     expect(looksLikeAddress('मैं घर पर उपलब्ध नहीं था, परसों दोपहर भेज देना')).toBe(false);
     expect(looksLikeAddress('நான் வீட்டில் இல்லை, நாளை மறுநாள் காலை அனுப்புங்க')).toBe(false);
+    expect(looksLikeAddress('Ghar pe koi nahi tha')).toBe(false);
+    expect(looksLikeAddress('घर में कोई नहीं था')).toBe(false);
+    expect(looksLikeAddress('வீட்டில் யாரும் இல்லை')).toBe(false);
+  });
 
-    // Real addresses with "ghar" still get intercepted before the LLM.
-    expect(looksLikeAddress('Ghar no 45, Shivaji Nagar, near Metro Gate, 411021')).toBe(true);
-    expect(looksLikeAddress('Makaan 12, Sector 5, opp Park, 560038')).toBe(true);
+  it('intercepts real addresses using ghar/घर/வீடு so they never reach the LLM', () => {
+    const realAddresses = [
+      'Mera ghar 12B, Nehru Colony',
+      'Ghar 42 Shanti Path',
+      'Ghar no. 7',
+      'Ghar #14',
+      'Mera ghar Shiv Mandir ke saamne',
+      'घर नंबर 12',
+      'घर नं 14, राम नगर',
+      'मेरा घर स्टेशन रोड 400013',
+      'घर, 12B',
+      'मेरा घर 12/4 है',
+      'வீடு எண் 12',
+      'என் வீடு எண் 45, அண்ணா நகர்',
+      'வீடு 23, கோவில் அருகில்',
+      'Mera ghar red gate wala, 560038',
+      'Makaan 12, Sector 5, opp Park, 560038',
+    ];
+    for (const addr of realAddresses) {
+      expect(looksLikeAddress(addr), `Expected address to be intercepted: ${addr}`).toBe(true);
+    }
   });
 
   it('recognizes day-after-tomorrow phrases in Hinglish, Hindi, and Tamil', () => {
@@ -36,5 +58,14 @@ describe('general multilingual intent & address-boundary fixes (new wording)', (
 
     const r2 = fallbackClassify('क्या प्रीपेड लिंक मिल सकता है?');
     expect(r2.intent).toBe('prepaid');
+  });
+
+  it('handles opt-out phrases and Tamil return requests deterministically', () => {
+    expect(isStopMessage('stop sending sms please')).toBe(true);
+    expect(isStopMessage('kripya message bhejna band karo')).toBe(true);
+    expect(isStopMessage('मैसेज बंद करो')).toBe(true);
+    expect(isStopMessage('please do not stop my delivery')).toBe(false);
+
+    expect(fallbackClassify('எனக்கு இந்த பொருள் வேண்டாம், திருப்பி எடுத்துக் கொள்ளுங்கள்').intent).toBe('rto');
   });
 });

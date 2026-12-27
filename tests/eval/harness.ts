@@ -221,7 +221,8 @@ export async function runEvalSuite(options: {
   now?: Date;
 }): Promise<EvalSummary> {
   const { samples, client, fakeTms, apiKey } = options;
-  const referenceNow = options.now ?? new Date();
+  const fixedNow = options.now;
+  const referenceNow = fixedNow ?? new Date();
   const referenceDateIst = formatIstDate(referenceNow);
 
   for (const pin of KNOWN_SAMPLE_PINCODES) {
@@ -238,7 +239,7 @@ export async function runEvalSuite(options: {
   for (let i = 0; i < samples.length; i++) {
     const sample = samples[i];
     const ndr = ndrs[i];
-    const caseNow = sample.now_iso ? new Date(sample.now_iso) : referenceNow;
+    const caseNow = sample.now_iso ? new Date(sample.now_iso) : (fixedNow ?? new Date());
 
     const started = await client.startConversation({ awb: ndr.awb, tms_api_key: apiKey });
     const replies: string[] = started.messages.map((m) => m.text);

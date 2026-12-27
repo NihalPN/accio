@@ -21,10 +21,15 @@ const PINCODE_ANY_DIGITS_RE = /(?<!\d)(\d{5,7})(?!\d)/;
 // Conservative marker list: if ANY of these appear in a customer message,
 // we treat it as potentially containing an address and NEVER send it to the LLM.
 const ADDRESS_MARKER_RE =
-  /\b(flat|house|h\.?\s*no|plot|bldg|building|apt|apartment|floor|flr|door|street|road|rd|lane|cross|main\s+(?:road|rd|street|st|lane|cross|marg|bazaar|market|gate|chowk|colony|nagar)|sector|sec|nagar|colony|extension|extn|layout|vihar|enclave|residency|tower|block|ward|gali|mohalla|marg|chowk|address|addr|pata|makaan|near|opp|opposite|behind|beside|landmark|ke\s+paas|ke\s+samne|ke\s+piche|pin\s*code|pincode|pin)\b/i;
+  /\b(flat|house|h\.?\s*no|plot|bldg|building|apt|apartment|floor|flr|door|street|road|rd|lane|cross|main\s+(?:road|rd|street|st|lane|cross|marg|bazaar|market|gate|chowk|colony|nagar)|sector|sec|nagar|colony|extension|extn|layout|vihar|enclave|residency|tower|block|ward|gali|mohalla|marg|chowk|address|addr|pata|makaan|near|opp|opposite|behind|beside|landmark|ke\s+pa?as|ke\s+sa?amne|ke\s+pi?che|ke\s+ba?azu|pin\s*code|pincode|pin)\b/i;
 
 const INDIC_ADDRESS_MARKER_RE =
-  /(पता|मकान|गली|सेक्टर|नगर|कॉलोनी|के\s*पास|के\s*सामने|पिन\s*कोड|பின்கோடு|முகவரி|தெரு|நகர்|அருகில்)/;
+  /(पता|मकान|गली|सेक्टर|नगर|कॉलोनी|के\s*पास|के\s*सामने|के\s*पीछे|पिन\s*कोड|பின்கோடு|முகவரி|தெரு|நகர்|அருகில்)/;
+
+// Matches ghar/घर/வீடு ONLY when accompanied by address structure (number, #, no., comma, or nearby indicator),
+// so conversational "Main ghar pe nahi tha" / "मैं घर पर नहीं था" / "நான் வீட்டில் இல்லை" stay out of address mode.
+const HOME_ADDRESS_STRUCT_RE =
+  /(?:\bghar\b\s*(?:no\.?|num(?:ber)?|#|,|\d)|\bghar\b[^.!?\n]{0,16}\d|(?:घर|வீடு)\s*(?:नंबर|नं\.?|संख्या|எண்|#|,|\d)|(?:घर|வீடு)[^।.!?\n]{0,14}\d)/i;
 
 const HOUSE_NO_COMMA_RE = /(?:^|[\s:])([A-Za-z]-?\d{1,4}[A-Za-z]?|\d{1,4}\/\d{1,4}[A-Za-z]?)\s*,/;
 
@@ -51,6 +56,7 @@ export function looksLikeAddress(
 
   if (ADDRESS_MARKER_RE.test(trimmed)) return true;
   if (INDIC_ADDRESS_MARKER_RE.test(trimmed)) return true;
+  if (HOME_ADDRESS_STRUCT_RE.test(trimmed)) return true;
   if (PINCODE_LABELED_RE.test(trimmed)) return true;
   if (PINCODE_EXACT_6_RE.test(trimmed)) return true;
   if (HOUSE_NO_COMMA_RE.test(trimmed)) return true;

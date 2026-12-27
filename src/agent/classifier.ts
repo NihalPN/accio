@@ -41,6 +41,11 @@ export interface ClassifyOptions {
 const STOP_RE =
   /^\s*(stop|unsubscribe|opt[\s\-]?out|do\s+not\s+message|stop\s+messaging|band\s+karo|मत\s+भेजो|रोको|நிறுத்து)\s*[.!]?\s*$/i;
 
+const STOP_PHRASE_RE =
+  /\b(unsubscribe|opt[\s\-]?out|do\s+not\s+message|stop\s+(?:messaging|messages?|texting|sending|sms|bhejna|all)|bhejna\s+band\s+karo|message\s+(?:bhejna\s+)?band\s+karo|no\s+more\s+messages?)\b|(मैसेज\s*(?:मत\s*भेजो|बंद\s*करो)|भेजना\s*बंद\s*करो|मत\s*भेजो|மெசேஜ்\s*(?:வேண்டாம்|நிறுத்து)|அனுப்ப\s*வேண்டாம்)/i;
+
+const NEGATED_STOP_RE = /\b(?:don'?t|do\s+not|never|mat)\s+stop\b/i;
+
 /**
  * Deterministic rule check for immediate STOP/opt-out.
  * Always runs before any LLM call or confirmation step.
@@ -49,7 +54,10 @@ export function isStopMessage(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   if (STOP_RE.test(trimmed)) return true;
-  if (/\bstop\b/i.test(trimmed) && trimmed.split(/\s+/).length <= 3) return true;
+  if (STOP_PHRASE_RE.test(trimmed)) return true;
+  if (!NEGATED_STOP_RE.test(trimmed) && /\bstop\b/i.test(trimmed) && trimmed.split(/\s+/).length <= 5) {
+    return true;
+  }
   return false;
 }
 
@@ -198,7 +206,7 @@ export function fallbackClassify(
     return { intent: 'prepaid', language, dayOffset: null, date: null, slot: null, reason: null, llmCostInr: 0, usedLlm: false };
   }
 
-  if (/\b(cancel|return|rto|never\s+ordered|didn't\s+order|did\s+not\s+order|don't\s+want|nahi\s+chahiye|wapas)\b/i.test(lower) || /(वापस|रद्द|नहीं\s*चाहिए|ரத்து|ஆர்டர்\s*செய்யவில்லை)/.test(trimmed)) {
+  if (/\b(cancel|return|rto|never\s+ordered|didn't\s+order|did\s+not\s+order|don't\s+want|nahi\s+chahiye|wapas)\b/i.test(lower) || /(वापस|रद्द|नहीं\s*चाहिए|ரத்து|ஆர்டர்\s*செய்யவில்லை|திருப்பி\s*அனுப்|திருப்பி|வேண்டாம்|வேணாம்)/.test(trimmed)) {
     return { intent: 'rto', language, dayOffset: null, date: null, slot: null, reason: 'customer_requested_rto', llmCostInr: 0, usedLlm: false };
   }
 
