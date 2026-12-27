@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 
 export const metadata: Metadata = {
   title: 'Dellivery NDR Rescue',
-  description: 'Foundation for NDR rescue agent, TMS client, and ops console',
+  description: 'Ops console and customer chat for failed deliveries',
 };
 
 export default function RootLayout({
