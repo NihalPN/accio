@@ -283,7 +283,12 @@ export class PostgresConsoleQueries implements ConsoleQueries {
 
     const convRes = await this.pool.query(
       `SELECT
-         COUNT(*)::int AS contacted_count,
+         COUNT(*) FILTER (
+           WHERE EXISTS (
+             SELECT 1 FROM messages m
+             WHERE m.conversation_id = conversations.id AND m.sender = 'agent'
+           )
+         )::int AS contacted_count,
          COUNT(*) FILTER (WHERE state = 'resolved')::int AS resolved_count,
          COUNT(*) FILTER (WHERE outcome_action = ANY($2))::int AS rescued_count,
          COALESCE(SUM(llm_cost_inr), 0)::float8 AS total_cost_inr,

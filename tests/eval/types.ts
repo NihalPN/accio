@@ -1,6 +1,6 @@
 import type { DeliverySlot, OutcomeAction, SupportedLanguage, TmsNdrEvent } from '@/core/types';
 
-export type EvalMode = 'live' | 'stub';
+export type EvalMode = 'live' | 'stub' | 'agent';
 
 export interface EvalGold {
   action: OutcomeAction;

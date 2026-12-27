@@ -42,7 +42,7 @@ const STOP_RE =
   /^\s*(stop|unsubscribe|opt[\s\-]?out|do\s+not\s+message|stop\s+messaging|band\s+karo|मत\s+भेजो|रोको|நிறுத்து)\s*[.!]?\s*$/i;
 
 const STOP_PHRASE_RE =
-  /\b(unsubscribe|opt[\s\-]?out|do\s+not\s+message|stop\s+(?:messaging|messages?|texting|sending|sms|bhejna|all)|bhejna\s+band\s+karo|message\s+(?:bhejna\s+)?band\s+karo|no\s+more\s+messages?)\b|(मैसेज\s*(?:मत\s*भेजो|बंद\s*करो)|भेजना\s*बंद\s*करो|मत\s*भेजो|மெசேஜ்\s*(?:வேண்டாம்|நிறுத்து)|அனுப்ப\s*வேண்டாம்)/i;
+  /\b(unsubscribe|opt[\s\-]?out|do\s+not\s+message|stop\s+(?:messaging|messages?|texting|sending|sms|bhejna|all)|bhejna\s+band\s+karo|message\s+(?:bhejna\s+)?band\s+karo|band\s+karo|no\s+more\s+messages?)\b|(मैसेज\s*(?:मत\s*भेजो|बंद\s*करो)|भेजना\s*बंद\s*करो|मत\s*भेजो|மெசேஜ்\s*(?:வேண்டாம்|நிறுத்து)|அனுப்ப\s*வேண்டாம்)/i;
 
 const NEGATED_STOP_RE = /\b(?:don'?t|do\s+not|never|mat)\s+stop\b/i;
 
@@ -97,6 +97,24 @@ const VALID_INTENTS: readonly ClassifiedIntent[] = [
 ];
 
 const VALID_SLOTS: readonly DeliverySlot[] = ['morning', 'afternoon', 'evening'];
+
+const llmStats = { calls: 0, fallbacks: 0, costInr: 0 };
+
+export function resetLlmStats(): void {
+  llmStats.calls = 0;
+  llmStats.fallbacks = 0;
+  llmStats.costInr = 0;
+}
+
+export function getLlmStats(): { calls: number; fallbacks: number; costInr: number } {
+  return { ...llmStats };
+}
+
+function positiveMs(raw: string | undefined, fallback: number): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return parsed;
+}
 
 function getLlmConfig(): {
   apiUrl: string;
@@ -289,6 +307,7 @@ export async function classifyMessage(
 
   const cfg = getLlmConfig();
   if (!cfg) {
+    llmStats.fallbacks += 1;
     return fallbackClassify(text, opts);
   }
 
@@ -309,14 +328,30 @@ export async function classifyMessage(
   });
 
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const maxRetries = 4;
-  const maxTotalWaitMs = opts.maxTotalWaitMs ?? 12_000;
+  const maxRetries = 1;
+  const maxTotalWaitMs = opts.maxTotalWaitMs ?? positiveMs(process.env.LLM_MAX_WAIT_MS, 3_000);
   let waitedMs = 0;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const unsure = (): ClassificationResult => {
+    llmStats.fallbacks += 1;
+    return {
+      intent: 'unknown',
+      language: fallbackLang,
+      dayOffset: null,
+      date: null,
+      slot: null,
+      reason: null,
+      llmCostInr: 0,
+      usedLlm: false,
+    };
+  };
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 15_000);
+    const timer = setTimeout(
+      () => controller.abort(),
+      Math.min(opts.timeoutMs ?? positiveMs(process.env.LLM_TIMEOUT_MS, 2_500), maxTotalWaitMs),
+    );
 
     try {
       const res = await fetchImpl(cfg.apiUrl, {
@@ -347,6 +382,9 @@ export async function classifyMessage(
             Number.isFinite(parsedSec) && parsedSec >= 0
               ? Math.ceil(parsedSec * 1000)
               : 1000 * 2 ** attempt;
+          if (desiredWaitMs > 1_000) {
+            return unsure();
+          }
           const waitMs = Math.min(remainingWaitMs, desiredWaitMs);
           safeLog(
             'warn',
@@ -360,16 +398,16 @@ export async function classifyMessage(
         }
         safeLog(
           'warn',
-          'LLM classification failed after retries; using fallback rules',
+          'LLM classification failed; asking again instead of guessing a write',
           { status: res.status },
           opts.piiContext,
         );
-        return fallbackClassify(text, opts);
+        return unsure();
       }
 
       if (!res.ok) {
-        safeLog('warn', 'LLM classification failed; using fallback rules', { status: res.status }, opts.piiContext);
-        return fallbackClassify(text, opts);
+        safeLog('warn', 'LLM classification failed; asking again instead of guessing a write', { status: res.status }, opts.piiContext);
+        return unsure();
       }
 
       const body = (await res.json()) as {
@@ -379,14 +417,14 @@ export async function classifyMessage(
 
       const content = body.choices?.[0]?.message?.content;
       if (!content) {
-        safeLog('warn', 'LLM returned empty content; using fallback rules', undefined, opts.piiContext);
-        return fallbackClassify(text, opts);
+        safeLog('warn', 'LLM returned empty content; asking again', undefined, opts.piiContext);
+        return unsure();
       }
 
       const parsed = parseLlmJson(content, fallbackLang);
       if (!parsed) {
-        safeLog('warn', 'LLM returned invalid JSON; using fallback rules', undefined, opts.piiContext);
-        return fallbackClassify(text, opts);
+        safeLog('warn', 'LLM returned invalid JSON; asking again', undefined, opts.piiContext);
+        return unsure();
       }
 
       const cost = estimateCostInr(
@@ -394,6 +432,8 @@ export async function classifyMessage(
         body.usage?.completion_tokens ?? 0,
         cfg,
       );
+      llmStats.calls += 1;
+      llmStats.costInr = Math.round((llmStats.costInr + cost) * 10000) / 10000;
 
       return {
         ...parsed,
@@ -402,26 +442,15 @@ export async function classifyMessage(
       };
     } catch (err) {
       clearTimeout(timer);
-      if (attempt < maxRetries) {
-        const waitMs = Math.min(10_000, 750 * 2 ** attempt);
-        safeLog(
-          'warn',
-          'LLM request error; retrying',
-          { attempt: attempt + 1, waitMs, error: err instanceof Error ? err.message : String(err) },
-          opts.piiContext,
-        );
-        await sleep(waitMs);
-        continue;
-      }
       safeLog(
         'warn',
-        'LLM classification request error; using fallback rules',
+        'LLM classification request error; asking again instead of guessing a write',
         { error: err instanceof Error ? err.message : String(err) },
         opts.piiContext,
       );
-      return fallbackClassify(text, opts);
+      return unsure();
     }
   }
 
-  return fallbackClassify(text, opts);
+  return unsure();
 }

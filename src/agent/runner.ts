@@ -384,7 +384,7 @@ export class ConversationAgent implements AgentRunner {
       await this.store.addLlmCost(tenant.tenantId, conv.id, classification.llmCostInr);
     }
 
-    const lang = clampLanguage(policy, classification.language);
+    const lang = detectedLang;
     if (lang !== conv.language) {
       await this.store.setLanguage(tenant.tenantId, conv.id, lang);
     }

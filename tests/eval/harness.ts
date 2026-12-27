@@ -271,7 +271,9 @@ export async function runEvalSuite(options: {
   const label =
     client.mode === 'stub'
       ? 'STUB RESULTS — NOT REAL AGENT ACCURACY (minimal plumbing stub)'
-      : 'LIVE EVAL HOOK RESULTS';
+      : client.mode === 'agent'
+        ? 'REAL AGENT RESULTS'
+        : 'LIVE EVAL HOOK RESULTS';
 
   return {
     mode: client.mode,

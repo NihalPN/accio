@@ -85,6 +85,91 @@ const LANDMARK_PATTERNS: RegExp[] = [
   /,\s*([^,]+?)\s+அருகில்/,
 ];
 
+const KNOWN_CITIES = [
+  'new delhi',
+  'hyderabad',
+  'bengaluru',
+  'bangalore',
+  'mumbai',
+  'bombay',
+  'chennai',
+  'madras',
+  'coimbatore',
+  'kolkata',
+  'calcutta',
+  'ahmedabad',
+  'lucknow',
+  'jaipur',
+  'delhi',
+  'patna',
+  'pune',
+  'noida',
+  'gurugram',
+  'gurgaon',
+  'faridabad',
+  'ghaziabad',
+  'chandigarh',
+  'indore',
+  'bhopal',
+  'nagpur',
+  'surat',
+  'kochi',
+  'mysuru',
+  'mysore',
+  'varanasi',
+  'kanpur',
+  'agra',
+  'ranchi',
+  'raipur',
+  'ludhiana',
+  'amritsar',
+  'dehradun',
+  'visakhapatnam',
+  'vijayawada',
+  'thiruvananthapuram',
+  'bhubaneswar',
+  'guwahati',
+];
+
+const STREET_WORD_RE =
+  /\b(road|rd|lane|street|st|gali|cross|nagar|colony|sector|flat|house|ghar|plot|block)\b/i;
+
+function titleCity(raw: string): string {
+  return raw
+    .trim()
+    .split(/\s+/)
+    .map((part) => (part ? part[0].toUpperCase() + part.slice(1).toLowerCase() : part))
+    .join(' ');
+}
+
+function stripToken(text: string, token: string): string {
+  const re = new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'), 'i');
+  return text
+    .replace(re, ' ')
+    .replace(/\s+,/g, ',')
+    .replace(/,{2,}/g, ',')
+    .replace(/^[,.\s\-:।]+|[,.\s\-:।]+$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function extractCityFromReply(text: string): { city: string; rest: string } | null {
+  for (const name of KNOWN_CITIES) {
+    const re = new RegExp(`(?<![A-Za-z])${name.replace(/\s+/g, '\\s+')}(?![A-Za-z])`, 'i');
+    const match = re.exec(text);
+    if (!match) continue;
+    return { city: titleCity(match[0]), rest: stripToken(text, match[0]) };
+  }
+
+  const parts = text.split(',').map((part) => part.trim()).filter(Boolean);
+  if (parts.length < 2) return null;
+  const last = parts[parts.length - 1];
+  if (!/^[A-Za-z][A-Za-z .'-]{1,40}$/.test(last) || STREET_WORD_RE.test(last) || /\d/.test(last)) {
+    return null;
+  }
+  return { city: titleCity(last), rest: parts.slice(0, -1).join(', ') };
+}
+
 function stripPreamble(text: string): string {
   const trimmed = text.trim();
   // Remove leading short sentences describing the issue (e.g., "Address is wrong. ...").
@@ -179,8 +264,11 @@ export function parseAddressReply(
     .replace(/\s{2,}/g, ' ')
     .trim();
 
-  const line1 = cleanedLine1.length >= 4 ? cleanedLine1 : (previous?.line1 ?? cleanedLine1);
-  const city = (previous?.city ?? defaultCity ?? '').trim();
+  const extracted = extractCityFromReply(cleanedLine1);
+  const line1Source = extracted ? extracted.rest : cleanedLine1;
+  const line1WithoutPhone = line1Source.replace(/(?:\+?91[\s-]?)?[6-9]\d{9}/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  const line1 = line1WithoutPhone.length >= 4 ? line1WithoutPhone : (previous?.line1 ?? line1WithoutPhone);
+  const city = (extracted?.city ?? previous?.city ?? defaultCity ?? '').trim();
 
   const parsed: ParsedAddressFields = { line1, landmark, pincode, city };
   return {

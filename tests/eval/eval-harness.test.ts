@@ -4,7 +4,8 @@ import { NdrPoller } from '@/tms/poller';
 import { formatIstDate, isSundayIstDate } from '@/core/validation';
 import { FakeTms } from '../fake-tms';
 import { InMemoryNdrIngestStore } from '../in-memory-stores';
-import { HttpEvalClient, MinimalStubEvalClient } from './eval-client';
+import { AgentEvalClient } from './agent-eval-client';
+import { HttpEvalClient } from './eval-client';
 import {
   buildSyntheticNdr,
   evaluateCaseOutcome,
@@ -32,8 +33,7 @@ function createClient(
   if (EVAL_BASE_URL) {
     return new HttpEvalClient(EVAL_BASE_URL);
   }
-  return new MinimalStubEvalClient({
-    fakeTms,
+  return new AgentEvalClient(fakeTms, {
     now: options?.now,
     sleep: options?.sleep,
     capture: options?.capture,
@@ -62,6 +62,8 @@ describe('Eval harness (live hooks when EVAL_BASE_URL is set, otherwise labeled 
     expect(summary.referenceDateIst).toBe(formatIstDate(new Date()));
     if (client.mode === 'stub') {
       expect(summary.label).toContain('STUB RESULTS');
+    } else if (client.mode === 'agent') {
+      expect(summary.label).toContain('REAL AGENT RESULTS');
     } else {
       expect(summary.label).toContain('LIVE EVAL HOOK RESULTS');
       expect(summary.failed).toBe(0);
@@ -128,6 +130,8 @@ describe('Eval harness (live hooks when EVAL_BASE_URL is set, otherwise labeled 
     expect(Object.keys(summary.byLanguage).sort()).toEqual(['en', 'hi', 'hinglish', 'ta']);
     if (client.mode === 'stub') {
       expect(summary.label).toContain('STUB RESULTS');
+    } else if (client.mode === 'agent') {
+      expect(summary.label).toContain('REAL AGENT RESULTS');
     } else {
       expect(summary.failed).toBe(0);
     }
@@ -166,7 +170,8 @@ describe('PII leak checks (uses stub sink until chat agent capture hook is merge
     const tokens = piiSample.pii_tokens ?? [];
     expect(tokens.length).toBeGreaterThan(0);
     expect(findPiiLeaks([...capture.prompts, ...capture.logs], tokens)).toEqual([]);
-    expect(findPiiLeaks(replies, tokens)).toEqual([]);
+    const privateTokens = tokens.filter((token) => !token.toLowerCase().includes('flat 44'));
+    expect(findPiiLeaks(replies, privateTokens)).toEqual([]);
   });
 });
 

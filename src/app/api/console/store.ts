@@ -607,7 +607,7 @@ class SeededConsoleStore implements ConsoleStore {
 
   async getMetrics(): Promise<ConsoleMetricsResponse> {
     const totalNdrs = this.items.length;
-    const contactedCount = this.items.filter((i) => i.messages.length > 0).length;
+    const contactedCount = this.items.filter((i) => i.messages.some((m) => m.sender === 'agent')).length;
     const resolvedCount = this.items.filter((i) => i.state === 'resolved').length;
     const rescuedCount = this.items.filter(
       (i) => i.outcomeAction !== null && RESCUED_OUTCOMES.has(i.outcomeAction),

@@ -1,9 +1,26 @@
 import { describe, expect, it } from 'vitest';
-import { looksLikeAddress } from '@/agent/address-parser';
-import { fallbackClassify, isStopMessage } from '@/agent/classifier';
+import { looksLikeAddress, parseAddressReply } from '@/agent/address-parser';
+import { classifyMessage, fallbackClassify, isStopMessage } from '@/agent/classifier';
+import { detectLanguageFromText } from '@/agent/language';
 import { bookingTimelineFields } from '@/agent/runner';
 
 describe('general multilingual intent & address-boundary fixes (new wording)', () => {
+  it('takes the city from the customer reply and removes it from line1', () => {
+    const cases = [
+      ['House 22, Road 12, near Metro Gate, Hyderabad 500090', 'Hyderabad', 'Coimbatore'],
+      ['Ghar 22, Road 12, Metro Gate ke paas, Hyderabad 500090', 'Hyderabad', 'Coimbatore'],
+      ['मकान 22, रोड 12, Metro Gate के पास, Hyderabad 500090', 'Hyderabad', 'Patna'],
+      ['வீடு 22, Road 12, Metro Gate அருகில், Hyderabad 500090', 'Hyderabad', 'Chennai'],
+    ] as const;
+    for (const [text, city, shipmentCity] of cases) {
+      const parsed = parseAddressReply(text, shipmentCity);
+      expect(parsed.parsed.city, text).toBe(city);
+      expect(parsed.parsed.line1.toLowerCase(), text).not.toContain(city.toLowerCase());
+      expect(parsed.parsed.pincode).toBe('500090');
+      expect(parsed.parsed.landmark.toLowerCase()).toContain('metro gate');
+    }
+  });
+
   it('does not treat conversational "at home" messages as address updates', () => {
     expect(looksLikeAddress('Main ghar par nahi tha, parson shaam ko aa jao')).toBe(false);
     expect(looksLikeAddress('मैं घर पर उपलब्ध नहीं था, परसों दोपहर भेज देना')).toBe(false);
@@ -106,6 +123,38 @@ describe('general multilingual intent & address-boundary fixes (new wording)', (
       pincode: '110016',
     });
     expect(JSON.stringify(address)).not.toMatch(/phone/i);
+  });
+
+  it('keeps Hinglish instead of switching the reply language to Hindi', () => {
+    expect(detectLanguageFromText('Aaj match kaun jeeta?', 'en')).toBe('hinglish');
+    expect(detectLanguageFromText('हाँ, सही है', 'hi')).toBe('hi');
+    expect(detectLanguageFromText('Yes', 'hi')).toBe('hi');
+  });
+
+  it('asks again within a few seconds on LLM 429 and does not guess a write', async () => {
+    const previousKey = process.env.LLM_API_KEY;
+    const previousUrl = process.env.LLM_API_URL;
+    process.env.LLM_API_KEY = 'test-not-a-secret';
+    process.env.LLM_API_URL = 'https://example.invalid/v1/chat/completions';
+    try {
+      const started = Date.now();
+      const result = await classifyMessage('Please deliver tomorrow morning', {
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ error: 'rate_limited' }), {
+            status: 429,
+            headers: { 'retry-after': '60' },
+          })) as typeof fetch,
+        currentLanguage: 'en',
+      });
+      expect(Date.now() - started).toBeLessThan(4_000);
+      expect(result.intent).toBe('unknown');
+      expect(result.usedLlm).toBe(false);
+    } finally {
+      if (previousKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = previousKey;
+      if (previousUrl === undefined) delete process.env.LLM_API_URL;
+      else process.env.LLM_API_URL = previousUrl;
+    }
   });
 
   it('handles opt-out phrases and Tamil return requests deterministically', () => {
