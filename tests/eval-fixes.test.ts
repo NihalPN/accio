@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { looksLikeAddress } from '@/agent/address-parser';
 import { fallbackClassify, isStopMessage } from '@/agent/classifier';
+import { bookingTimelineFields } from '@/agent/runner';
 
 describe('general multilingual intent & address-boundary fixes (new wording)', () => {
   it('does not treat conversational "at home" messages as address updates', () => {
@@ -77,6 +78,34 @@ describe('general multilingual intent & address-boundary fixes (new wording)', (
     expect(phoneOff.dayOffset).toBe(1);
     expect(phoneOff.slot).toBe('afternoon');
     expect(fallbackClassify('Can you recommend a good phone?').intent).toBe('off_topic');
+  });
+
+  it('stores booked date, slot, and address on the timeline without a phone', () => {
+    const reattempt = bookingTimelineFields({
+      action: 'reattempt',
+      day_offset: 1,
+      slot: 'morning',
+      date: '2026-12-28',
+    });
+    expect(reattempt.summary).toContain('2026-12-28');
+    expect(reattempt.summary).toContain('morning');
+    expect(reattempt.metadata).toMatchObject({ date: '2026-12-28', slot: 'morning' });
+
+    const address = bookingTimelineFields({
+      action: 'address_update',
+      line1: 'Flat 12, Green Park',
+      landmark: 'Metro Gate',
+      city: 'Delhi',
+      pincode: '110016',
+    });
+    expect(address.summary).not.toContain('Flat 12');
+    expect(address.summary).not.toContain('110016');
+    expect(address.metadata).toMatchObject({
+      line1: 'Flat 12, Green Park',
+      landmark: 'Metro Gate',
+      pincode: '110016',
+    });
+    expect(JSON.stringify(address)).not.toMatch(/phone/i);
   });
 
   it('handles opt-out phrases and Tamil return requests deterministically', () => {

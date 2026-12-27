@@ -752,6 +752,12 @@ body {
   font-weight: 600;
 }
 
+.timeline-booking {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--ops-text);
+}
+
 /* ---------- Reply Composer ---------- */
 
 .composer {

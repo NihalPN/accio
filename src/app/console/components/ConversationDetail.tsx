@@ -21,6 +21,17 @@ const STATE_LABELS: Record<string, string> = {
   handed_to_ops: 'Handed to ops',
 };
 
+function bookingDetail(metadata: Record<string, unknown>): string | null {
+  if (typeof metadata.date === 'string' && typeof metadata.slot === 'string') {
+    return `${metadata.date} · ${metadata.slot}`;
+  }
+  if (typeof metadata.line1 !== 'string') return null;
+  const parts = [metadata.line1, metadata.landmark, metadata.city, metadata.pincode].filter(
+    (part): part is string => typeof part === 'string' && part.length > 0,
+  );
+  return parts.length > 0 ? parts.join(', ') : null;
+}
+
 function formatTime(iso: string): string {
   const date = new Date(iso);
   return date.toLocaleString('en-IN', {
@@ -185,7 +196,9 @@ export function ConversationDetail({
             {timeline.length === 0 ? (
               <div className="queue-empty">No timeline events recorded for this shipment.</div>
             ) : (
-              timeline.map((ev) => (
+              timeline.map((ev) => {
+                const booked = bookingDetail(ev.metadata);
+                return (
                 <div key={ev.id} className="timeline-item">
                   <span className="timeline-dot" aria-hidden="true" />
                   <div className="timeline-head">
@@ -195,8 +208,10 @@ export function ConversationDetail({
                   <div className={`timeline-summary${ev.eventType === 'OPT_OUT_TMS_FAILED' ? ' timeline-summary-failed' : ''}`}>
                     {ev.summary}
                   </div>
+                  {booked && <div className="timeline-booking">{booked}</div>}
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         )}

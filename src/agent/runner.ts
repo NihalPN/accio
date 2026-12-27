@@ -105,6 +105,39 @@ function buildPiiContext(shipment: StoredShipment | null, landmark?: string | nu
   };
 }
 
+export function bookingTimelineFields(outcome: Outcome): {
+  summary: string;
+  metadata: Record<string, string | number | null>;
+} {
+  if (outcome.action === 'reattempt') {
+    return {
+      summary: `Re-attempt booked for ${outcome.date ?? 'confirmed date'} ${outcome.slot}`,
+      metadata: {
+        action: 'reattempt',
+        date: outcome.date ?? null,
+        slot: outcome.slot,
+        dayOffset: outcome.day_offset,
+      },
+    };
+  }
+  if (outcome.action === 'address_update') {
+    return {
+      summary: 'Address update written to TMS',
+      metadata: {
+        action: 'address_update',
+        line1: outcome.line1,
+        landmark: outcome.landmark,
+        city: outcome.city ?? null,
+        pincode: outcome.pincode,
+      },
+    };
+  }
+  return {
+    summary: `Outcome ${outcome.action} written to TMS`,
+    metadata: { action: outcome.action },
+  };
+}
+
 function istDayOffset(dateStr: string, now: Date): number {
   const today = formatIstDate(now);
   const t0 = Date.parse(`${today}T00:00:00Z`);
@@ -804,13 +837,14 @@ export class ConversationAgent implements AgentRunner {
   ): Promise<AgentTurnResult> {
     if (writeStatus === 'succeeded') {
       await this.conversations.recordOutcome(tenant.tenantId, conv.id, outcome, 0);
+      const booking = bookingTimelineFields(outcome);
       await this.timeline.appendEvent({
         tenantId: tenant.tenantId,
         awb: conv.awb,
         ndrId: conv.ndrId,
         eventType: 'TMS_WRITE_SUCCEEDED',
-        summary: `Outcome ${outcome.action} written to TMS`,
-        metadata: { conversationId: conv.id, action },
+        summary: booking.summary,
+        metadata: { conversationId: conv.id, ...booking.metadata },
       });
       const reply = writeCompletedReply(lang, action);
       await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);

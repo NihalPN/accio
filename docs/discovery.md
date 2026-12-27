@@ -36,4 +36,4 @@ Live TMS and live Gemini were not run against the 300 cases.
 
 A failed reattempt, address, prepaid, or RTO write is not retried under the same idempotency key. A failed opt-out is retried on that same key, local suppression stays on, and the console shows the TMS failure until a later retry succeeds.
 
-A successful write does not update the shipment row. The timeline does not store the booked date, slot, or address. The console shows masked chat text, so ops do not see the new address there. `.env.example` uses Postgres port 5432. Compose publishes 5434. Contacted percent counts conversation rows, not sent agent messages.
+A successful write does not update the shipment row. The timeline stores the booked date and slot in the summary, and the address change in event metadata. The console timeline shows those fields. Log lines do not. The chat pane still uses the masked message body. `.env.example` uses Postgres port 5432. Compose publishes 5434. Contacted percent counts conversation rows, not sent agent messages.

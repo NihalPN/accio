@@ -36,7 +36,7 @@ Write requests use the `write` lane. Poll requests use the `poll` lane. The limi
 
 Tenant API keys are encrypted at rest with `TENANT_KEY_SECRET`. Tables are scoped by `tenant_id`: shipments, NDR events, conversations, messages, timeline events, opt-outs, and the write queue. Opt-out is keyed by tenant and phone, so a later shipment for that phone gets no agent message.
 
-Timeline rows are per AWB. The console reads them from `timeline_events`. It does not copy the TMS shipment timeline.
+Timeline rows are per AWB. A successful reattempt stores date and slot. An address write stores line1, landmark, city, and pincode in event metadata, not in the log line. The console timeline renders those fields. It does not copy the TMS shipment timeline.
 
 ## Console and cost
 
