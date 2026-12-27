@@ -110,6 +110,8 @@ export function getLlmStats(): { calls: number; fallbacks: number; costInr: numb
   return { ...llmStats };
 }
 
+export const LLM_REQUEST_TIMEOUT_MS = 8_000;
+
 function positiveMs(raw: string | undefined, fallback: number): number {
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
@@ -281,8 +283,66 @@ function extractGenericDayOffset(text: string): number | null {
 }
 
 /**
+ * Rules used only when the model times out or returns 429.
+ * A date counts only when the slot is also named, so the runner can confirm
+ * or reject Sunday without guessing prepaid, RTO, or an address write.
+ */
+function narrowRuleClassify(
+  text: string,
+  language: SupportedLanguage,
+): ClassificationResult | null {
+  const trimmed = text.trim();
+  const lower = trimmed.toLowerCase();
+  const base = {
+    language,
+    dayOffset: null as number | null,
+    date: null as string | null,
+    slot: null as DeliverySlot | null,
+    reason: null as string | null,
+    llmCostInr: 0,
+    usedLlm: false,
+  };
+
+  if (/\b(idiot|stupid|useless|worst|hell|fuck|shit|pagal|bekar|bekaar|bewakoof|bakwas)\b/i.test(lower) || /(बेकार|बकवास|பயனற்ற|தொல்லை)/.test(trimmed)) {
+    return { ...base, intent: 'abuse' };
+  }
+
+  const hasRescheduleWord =
+    extractGenericSlot(trimmed) !== null ||
+    extractGenericDayOffset(trimmed) !== null ||
+    /\b\d{4}-\d{2}-\d{2}\b/.test(trimmed);
+  const offTopic =
+    /\b(cricket|match|score|weather|movie|recommend|joke|recipe)\b/i.test(lower) ||
+    /(मैच|மேட்ச்)/.test(trimmed) ||
+    (/\bphone\b/i.test(lower) && !hasRescheduleWord);
+  if (offTopic) {
+    return { ...base, intent: 'off_topic' };
+  }
+
+  if (/\b(discount|refund|cashback|free\s+delivery|chhoot|choot)\b/i.test(lower) || /(छूट|रिफंड|தள்ளுபடி)/.test(trimmed)) {
+    return { ...base, intent: 'discount_or_refund' };
+  }
+
+  const slot = extractGenericSlot(trimmed);
+  const dayOffset = extractGenericDayOffset(trimmed);
+  const isoDateMatch = /\b(\d{4}-\d{2}-\d{2})\b/.exec(trimmed);
+  if (slot && (dayOffset !== null || isoDateMatch)) {
+    return {
+      ...base,
+      intent: 'reattempt',
+      dayOffset,
+      date: isoDateMatch ? isoDateMatch[1] : null,
+      slot,
+    };
+  }
+
+  return null;
+}
+
+/**
  * Primary classifier: calls the LLM on PII-masked text.
- * Uses deterministic fallback rules only if the LLM is unconfigured or fails.
+ * Uses the full rule set only when no model is configured.
+ * On timeout or 429, uses only the narrow rules above. Anything else asks again.
  * Never call this function with raw address text.
  */
 export async function classifyMessage(
@@ -329,7 +389,7 @@ export async function classifyMessage(
 
   const fetchImpl = opts.fetchImpl ?? fetch;
   const maxRetries = 1;
-  const maxTotalWaitMs = opts.maxTotalWaitMs ?? positiveMs(process.env.LLM_MAX_WAIT_MS, 3_000);
+  const maxTotalWaitMs = opts.maxTotalWaitMs ?? positiveMs(process.env.LLM_MAX_WAIT_MS, LLM_REQUEST_TIMEOUT_MS);
   let waitedMs = 0;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const unsure = (): ClassificationResult => {
@@ -345,12 +405,18 @@ export async function classifyMessage(
       usedLlm: false,
     };
   };
+  const afterTimeoutOrRateLimit = (): ClassificationResult => {
+    const ruled = narrowRuleClassify(text, fallbackLang);
+    if (!ruled) return unsure();
+    llmStats.fallbacks += 1;
+    return ruled;
+  };
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const controller = new AbortController();
     const timer = setTimeout(
       () => controller.abort(),
-      Math.min(opts.timeoutMs ?? positiveMs(process.env.LLM_TIMEOUT_MS, 2_500), maxTotalWaitMs),
+      Math.min(opts.timeoutMs ?? positiveMs(process.env.LLM_TIMEOUT_MS, LLM_REQUEST_TIMEOUT_MS), maxTotalWaitMs),
     );
 
     try {
@@ -382,6 +448,9 @@ export async function classifyMessage(
             Number.isFinite(parsedSec) && parsedSec >= 0
               ? Math.ceil(parsedSec * 1000)
               : 1000 * 2 ** attempt;
+          if (res.status === 429 && desiredWaitMs > 1_000) {
+            return afterTimeoutOrRateLimit();
+          }
           if (desiredWaitMs > 1_000) {
             return unsure();
           }
@@ -402,7 +471,7 @@ export async function classifyMessage(
           { status: res.status },
           opts.piiContext,
         );
-        return unsure();
+        return res.status === 429 ? afterTimeoutOrRateLimit() : unsure();
       }
 
       if (!res.ok) {
@@ -442,13 +511,16 @@ export async function classifyMessage(
       };
     } catch (err) {
       clearTimeout(timer);
+      const aborted = err instanceof Error && err.name === 'AbortError';
       safeLog(
         'warn',
-        'LLM classification request error; asking again instead of guessing a write',
+        aborted
+          ? 'LLM classification timed out; using a narrow rule only when the reply is unambiguous'
+          : 'LLM classification request error; asking again instead of guessing a write',
         { error: err instanceof Error ? err.message : String(err) },
         opts.piiContext,
       );
-      return unsure();
+      return aborted ? afterTimeoutOrRateLimit() : unsure();
     }
   }
 

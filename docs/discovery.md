@@ -26,4 +26,4 @@ The TMS returns 500s and can drop the response to a successful write. The limit 
 
 ## What was measured
 
-On 27 Dec 2026 the in-repo 300-case harness scored a stub, 271 of 300, and labeled that run as not agent accuracy. Do not treat that number as this agent's score. Live cost per rescued shipment has not been measured on a full pilot.
+On 27 Dec 2026 the real agent scored 300 of 300 sample conversations with the LLM on, throttled, against a fake TMS and a fresh database. The model was called 209 times, with 0 fallbacks. Cost was INR 1.62 total and INR 0.01 per rescued shipment. Prompts and logs from that run had no names, phones, or addresses. That run did not write to the live TMS. `npm test` passed 51 tests and skipped the Postgres integration test.

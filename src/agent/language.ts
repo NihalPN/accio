@@ -13,7 +13,7 @@ export function normalizeLanguage(raw?: string | null): SupportedLanguage | null
 const DEVANAGARI_RE = /[\u0900-\u097F]/;
 const TAMIL_RE = /[\u0B80-\u0BFF]/;
 const HINGLISH_HINT_RE =
-  /\b(haan|nahi|nahin|chahiye|bhej|bhejo|kal|parso|aaj|subah|dopahar|shaam|ghar|pata|galat|wapas|paise|cash|sahi|karo|bhai|bhaiya|mera|meri|kya|kyun|mat|paas)\b/i;
+  /\b(haan|nahi|nahin|chahiye|bhej|bhejo|kal|parso|aaj|subah|dopahar|shaam|ghar|pata|galat|wapas|paise|sahi|karo|bhai|bhaiya|mera|meri|kya|kyun|mat|paas)\b/i;
 
 export function detectLanguageFromText(
   text: string,

@@ -85,6 +85,63 @@ const LANDMARK_PATTERNS: RegExp[] = [
   /,\s*([^,]+?)\s+அருகில்/,
 ];
 
+const SCRIPT_CITIES: Array<[string, string]> = [
+  ['नई दिल्ली', 'New Delhi'],
+  ['नयी दिल्ली', 'New Delhi'],
+  ['புது தில்லி', 'New Delhi'],
+  ['दिल्ली', 'Delhi'],
+  ['டெல்லி', 'Delhi'],
+  ['मुंबई', 'Mumbai'],
+  ['मुम्बई', 'Mumbai'],
+  ['மும்பை', 'Mumbai'],
+  ['बेंगलुरु', 'Bengaluru'],
+  ['बेंगलूरु', 'Bengaluru'],
+  ['பெங்களூரு', 'Bengaluru'],
+  ['பெங்களூர்', 'Bengaluru'],
+  ['चेन्नई', 'Chennai'],
+  ['சென்னை', 'Chennai'],
+  ['हैदराबाद', 'Hyderabad'],
+  ['ஹைதராபாத்', 'Hyderabad'],
+  ['कोलकाता', 'Kolkata'],
+  ['கொல்கத்தா', 'Kolkata'],
+  ['कोयंबटूर', 'Coimbatore'],
+  ['கோயம்புத்தூர்', 'Coimbatore'],
+  ['लखनऊ', 'Lucknow'],
+  ['லக்னோ', 'Lucknow'],
+  ['जयपुर', 'Jaipur'],
+  ['ஜெய்ப்பூர்', 'Jaipur'],
+  ['अहमदाबाद', 'Ahmedabad'],
+  ['அகமதாபாத்', 'Ahmedabad'],
+  ['पटना', 'Patna'],
+  ['பாட்னா', 'Patna'],
+  ['नोएडा', 'Noida'],
+  ['நொய்டா', 'Noida'],
+  ['गुरुग्राम', 'Gurugram'],
+  ['குருகிராம்', 'Gurugram'],
+  ['गुड़गांव', 'Gurgaon'],
+  ['पुणे', 'Pune'],
+  ['புனே', 'Pune'],
+  ['चंडीगढ़', 'Chandigarh'],
+  ['इंदौर', 'Indore'],
+  ['भोपाल', 'Bhopal'],
+  ['नागपुर', 'Nagpur'],
+  ['सूरत', 'Surat'],
+  ['कोच्चि', 'Kochi'],
+  ['मैसूर', 'Mysuru'],
+  ['वाराणसी', 'Varanasi'],
+  ['कानपुर', 'Kanpur'],
+  ['आगरा', 'Agra'],
+  ['रांची', 'Ranchi'],
+  ['रायपुर', 'Raipur'],
+  ['लुधियाना', 'Ludhiana'],
+  ['अमृतसर', 'Amritsar'],
+  ['देहरादून', 'Dehradun'],
+  ['विशाखापट्टनम', 'Visakhapatnam'],
+  ['विजयवाड़ा', 'Vijayawada'],
+  ['भुवनेश्वर', 'Bhubaneswar'],
+  ['गुवाहाटी', 'Guwahati'],
+];
+
 const KNOWN_CITIES = [
   'new delhi',
   'hyderabad',
@@ -154,6 +211,12 @@ function stripToken(text: string, token: string): string {
 }
 
 function extractCityFromReply(text: string): { city: string; rest: string } | null {
+  const scriptCities = [...SCRIPT_CITIES].sort((a, b) => b[0].length - a[0].length);
+  for (const [name, city] of scriptCities) {
+    if (!text.includes(name)) continue;
+    return { city, rest: stripToken(text, name) };
+  }
+
   for (const name of KNOWN_CITIES) {
     const re = new RegExp(`(?<![A-Za-z])${name.replace(/\s+/g, '\\s+')}(?![A-Za-z])`, 'i');
     const match = re.exec(text);
@@ -168,6 +231,32 @@ function extractCityFromReply(text: string): { city: string; rest: string } | nu
     return null;
   }
   return { city: titleCity(last), rest: parts.slice(0, -1).join(', ') };
+}
+
+const REQUEST_PREFIXES: RegExp[] = [
+  /^(?:please\s+|kindly\s+)?(?:deliver|delivery|send|ship)\s+(?:it\s+|this\s+)?(?:to|at)\s+/i,
+  /^(?:please\s+|kripya\s+)?(?:yahan\s+|yaha\s+)?deliver\s+kar(?:o|\s+do|\s+den|\s+dijie|\s+dijiye)\s+(?:to\s+)?/i,
+  /^कृपया\s+(?:इसे\s+|यहाँ\s+)?(?:डिलीवर|डिलीवरी)\s*(?:करें|करो|कर\s*दीजिए|कीजिए|कर\s*दो)\s*/u,
+  /^(?:यहाँ\s+)?(?:डिलीवर|डिलीवरी)\s*(?:करें|करो|कर\s*दीजिए|कर\s*दो)\s*/u,
+  /^कृपया\s+(?:इसे\s+)?(?:भेजें|भेज\s*दो|भेज\s*दीजिए)\s*/u,
+  /^தயவுசெய்து\s+(?:இங்கே\s+|இங்கு\s+)?(?:டெலிவரி|டெலிவர்)\s*(?:செய்யுங்கள்|செய்யவும்|பண்ணுங்க|பண்ணவும்)\s*/u,
+  /^இங்கே\s+(?:டெலிவரி|டெலிவர்)\s*(?:செய்யுங்கள்|செய்யவும்)\s*/u,
+];
+
+function stripRequestPrefix(text: string): string {
+  let next = text.trim();
+  for (let pass = 0; pass < 3; pass += 1) {
+    let changed = false;
+    for (const re of REQUEST_PREFIXES) {
+      const stripped = next.replace(re, '').trim();
+      if (stripped.length > 0 && stripped !== next) {
+        next = stripped;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  return next;
 }
 
 function stripPreamble(text: string): string {
@@ -237,7 +326,7 @@ export function parseAddressReply(
 
   // 2. Remove trailing "pincode ... hai" residue and leading preamble.
   working = working.replace(TRAILING_PIN_PART_RE, '').trim();
-  working = stripPreamble(working);
+  working = stripRequestPrefix(stripPreamble(working));
 
   // Also strip leading connector words after preamble removal ("It is ...").
   working = working.replace(/^(?:it\s+is|yeh\s+hai|is)\s+/i, '').trim();
@@ -266,9 +355,11 @@ export function parseAddressReply(
 
   const extracted = extractCityFromReply(cleanedLine1);
   const line1Source = extracted ? extracted.rest : cleanedLine1;
-  const line1WithoutPhone = line1Source.replace(/(?:\+?91[\s-]?)?[6-9]\d{9}/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  const line1WithoutPhone = stripRequestPrefix(
+    line1Source.replace(/(?:\+?91[\s-]?)?[6-9]\d{9}/g, ' ').replace(/\s{2,}/g, ' ').trim(),
+  );
   const line1 = line1WithoutPhone.length >= 4 ? line1WithoutPhone : (previous?.line1 ?? line1WithoutPhone);
-  const city = (extracted?.city ?? previous?.city ?? defaultCity ?? '').trim();
+  const city = (extracted ? extracted.city : (previous?.city ?? defaultCity ?? '')).trim();
 
   const parsed: ParsedAddressFields = { line1, landmark, pincode, city };
   return {

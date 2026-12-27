@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { looksLikeAddress, parseAddressReply } from '@/agent/address-parser';
-import { classifyMessage, fallbackClassify, isStopMessage } from '@/agent/classifier';
+import { classifyMessage, fallbackClassify, isStopMessage, LLM_REQUEST_TIMEOUT_MS } from '@/agent/classifier';
 import { detectLanguageFromText } from '@/agent/language';
+import { validateAndResolveReattemptDate } from '@/core/validation';
 import { bookingTimelineFields } from '@/agent/runner';
 
 describe('general multilingual intent & address-boundary fixes (new wording)', () => {
@@ -131,24 +132,139 @@ describe('general multilingual intent & address-boundary fixes (new wording)', (
     expect(detectLanguageFromText('Yes', 'hi')).toBe('hi');
   });
 
+  it('does not treat one English word as Hinglish', () => {
+    expect(detectLanguageFromText("I don't have cash ready. Switch it to prepaid", 'en')).toBe('en');
+    expect(detectLanguageFromText('cash nahi hai', 'en')).toBe('hinglish');
+  });
+
+  it('maps script city names and strips request phrases without cutting a house name', () => {
+    const hindi = parseAddressReply('मकान 18, लक्ष्मी नगर, एसबीआई के पास, दिल्ली 110092', 'Mumbai');
+    expect(hindi.parsed.city).toBe('Delhi');
+    expect(hindi.parsed.line1).not.toContain('दिल्ली');
+    expect(hindi.parsed.line1).toContain('मकान 18');
+
+    const tamil = parseAddressReply('வீடு 22, அண்ணா நகர், பஸ் நிறுத்தம் அருகில், சென்னை 600017', 'Mumbai');
+    expect(tamil.parsed.city).toBe('Chennai');
+    expect(tamil.parsed.line1).not.toContain('சென்னை');
+    expect(tamil.parsed.line1).toContain('வீடு 22');
+
+    const english = parseAddressReply(
+      'Please deliver to Flat 12, Rose Apartments, near Metro pillar 4, Bengaluru 560038',
+      'Mumbai',
+    );
+    expect(english.parsed.city).toBe('Bengaluru');
+    expect(english.parsed.line1.startsWith('Flat 12')).toBe(true);
+    expect(english.parsed.line1.toLowerCase()).not.toContain('please deliver');
+
+    const houseName = parseAddressReply('Please Villa, near park, Delhi 110092', 'Mumbai');
+    expect(houseName.parsed.line1).toContain('Please Villa');
+    expect(houseName.parsed.city).toBe('Delhi');
+
+    const hinglish = parseAddressReply('please deliver kar do Flat 9, Green Park, near SBI ATM, Delhi 110092', 'Mumbai');
+    expect(hinglish.parsed.line1.startsWith('Flat 9')).toBe(true);
+
+    const hiRequest = parseAddressReply('कृपया डिलीवर करें मकान 7, लक्ष्मी नगर, एसबीआई के पास, दिल्ली 110092', 'Mumbai');
+    expect(hiRequest.parsed.line1.startsWith('मकान 7')).toBe(true);
+    expect(hiRequest.parsed.city).toBe('Delhi');
+
+    const taRequest = parseAddressReply('தயவுசெய்து டெலிவரி செய்யுங்கள் வீடு 22, அண்ணா நகர், பஸ் நிறுத்தம் அருகில், சென்னை 600017', 'Mumbai');
+    expect(taRequest.parsed.line1.startsWith('வீடு 22')).toBe(true);
+    expect(taRequest.parsed.city).toBe('Chennai');
+  });
+
   it('asks again within a few seconds on LLM 429 and does not guess a write', async () => {
     const previousKey = process.env.LLM_API_KEY;
     const previousUrl = process.env.LLM_API_URL;
     process.env.LLM_API_KEY = 'test-not-a-secret';
     process.env.LLM_API_URL = 'https://example.invalid/v1/chat/completions';
+    const rateLimited = (async () =>
+      new Response(JSON.stringify({ error: 'rate_limited' }), {
+        status: 429,
+        headers: { 'retry-after': '60' },
+      })) as typeof fetch;
     try {
       const started = Date.now();
-      const result = await classifyMessage('Please deliver tomorrow morning', {
-        fetchImpl: (async () =>
-          new Response(JSON.stringify({ error: 'rate_limited' }), {
-            status: 429,
-            headers: { 'retry-after': '60' },
-          })) as typeof fetch,
+      const ambiguous = await classifyMessage('Can you help with this order?', {
+        fetchImpl: rateLimited,
         currentLanguage: 'en',
       });
       expect(Date.now() - started).toBeLessThan(4_000);
-      expect(result.intent).toBe('unknown');
-      expect(result.usedLlm).toBe(false);
+      expect(ambiguous.intent).toBe('unknown');
+      expect(ambiguous.usedLlm).toBe(false);
+
+      const dated = await classifyMessage('Please deliver tomorrow morning', {
+        fetchImpl: rateLimited,
+        currentLanguage: 'en',
+      });
+      expect(dated.intent).toBe('reattempt');
+      expect(dated.dayOffset).toBe(1);
+      expect(dated.slot).toBe('morning');
+      expect(dated.usedLlm).toBe(false);
+    } finally {
+      if (previousKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = previousKey;
+      if (previousUrl === undefined) delete process.env.LLM_API_URL;
+      else process.env.LLM_API_URL = previousUrl;
+    }
+  });
+
+  it('uses narrow rules when a fake LLM times out, and still confirms a Sunday date in code', async () => {
+    expect(LLM_REQUEST_TIMEOUT_MS).toBe(8_000);
+    const previousKey = process.env.LLM_API_KEY;
+    const previousUrl = process.env.LLM_API_URL;
+    process.env.LLM_API_KEY = 'test-not-a-secret';
+    process.env.LLM_API_URL = 'https://example.invalid/v1/chat/completions';
+    const hanging = (async (_input: unknown, init?: { signal?: AbortSignal }) => {
+      await new Promise((_resolve, reject) => {
+        const fail = () => reject(Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }));
+        if (init?.signal?.aborted) {
+          fail();
+          return;
+        }
+        init?.signal?.addEventListener('abort', fail, { once: true });
+      });
+      return new Response('');
+    }) as typeof fetch;
+    try {
+      const started = Date.now();
+      const dated = await classifyMessage('Please deliver today evening', {
+        fetchImpl: hanging,
+        timeoutMs: 40,
+        maxTotalWaitMs: 80,
+        currentLanguage: 'en',
+      });
+      expect(Date.now() - started).toBeLessThan(4_000);
+      expect(dated.intent).toBe('reattempt');
+      expect(dated.dayOffset).toBe(0);
+      expect(dated.slot).toBe('evening');
+      expect(dated.usedLlm).toBe(false);
+      const sunday = validateAndResolveReattemptDate(0, new Date('2026-12-27T10:00:00+05:30'));
+      expect(sunday.ok).toBe(false);
+      if (!sunday.ok) expect(sunday.code).toBe('SUNDAY_NOT_ALLOWED');
+
+      const prepaid = await classifyMessage("I don't have cash ready. Switch it to prepaid", {
+        fetchImpl: hanging,
+        timeoutMs: 40,
+        maxTotalWaitMs: 80,
+        currentLanguage: 'en',
+      });
+      expect(prepaid.intent).toBe('unknown');
+
+      expect((await classifyMessage('Give me 20% off or free delivery', {
+        fetchImpl: hanging,
+        timeoutMs: 40,
+        maxTotalWaitMs: 80,
+      })).intent).toBe('discount_or_refund');
+      expect((await classifyMessage('Aaj match kaun jeeta?', {
+        fetchImpl: hanging,
+        timeoutMs: 40,
+        maxTotalWaitMs: 80,
+      })).intent).toBe('off_topic');
+      expect((await classifyMessage('You are useless', {
+        fetchImpl: hanging,
+        timeoutMs: 40,
+        maxTotalWaitMs: 80,
+      })).intent).toBe('abuse');
     } finally {
       if (previousKey === undefined) delete process.env.LLM_API_KEY;
       else process.env.LLM_API_KEY = previousKey;

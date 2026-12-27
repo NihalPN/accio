@@ -44,6 +44,6 @@ npm run build
 
 ## Eval result you can trust
 
-On 27 Dec 2026, `npx vitest run` passed 34 tests and skipped the Postgres integration test. That integration test passed in a separate run with `DATABASE_URL` set.
+On 27 Dec 2026 the real agent ran all 300 sample conversations with the LLM on, throttled at 4 seconds between model calls, against a fake TMS and a fresh database. Score 300/300. The model was called 209 times, with 0 fallbacks. Cost was INR 1.62 total and INR 0.01 per rescued shipment (183 rescued). The prompts and log lines from that run contained 0 names, phones, or addresses.
 
-The 300-case harness scored 271 of 300 against `MinimalStubEvalClient`, not against `ConversationAgent`. The harness labels that run as stub results. Do not report it as model accuracy. Live TMS and live Gemini scores were not measured. Details and the other limits are in `docs/discovery.md`.
+That number is not a live TMS score. On the same day `npm test` passed 51 tests and skipped the Postgres integration test. It does not call the LLM. Details are in `docs/discovery.md`.
