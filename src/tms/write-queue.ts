@@ -136,8 +136,8 @@ export function didWriteApplyToShipment(
   }
 }
 
-const OPT_OUT_QUEUE_ATTEMPTS = 3;
-const OPT_OUT_RETRY_DELAY_MS = 15_000;
+const MAX_WRITE_QUEUE_ATTEMPTS = 5;
+const WRITE_RETRY_DELAY_MS = 15_000;
 
 export interface WriteQueueWorkerOptions {
   workerId?: string;
@@ -232,11 +232,7 @@ export class WriteQueueWorker {
       return { job, status: 'succeeded' };
     }
     if (job.status === 'failed') {
-      if (input.action !== 'opt-out') {
-        return { job, status: 'failed' };
-      }
-      const retried = await this.retryFailedJob(job, input.tenant);
-      return this.requeueOptOutIfNeeded(retried);
+      return { job, status: 'failed' };
     }
 
     const claimed = await this.store.claimJobById(job.id, this.workerId);
@@ -249,13 +245,7 @@ export class WriteQueueWorker {
       throw new Error(`Write job ${job.id} is currently in flight and could not be claimed.`);
     }
 
-    const result = await this.executeClaimedJob(claimed, input.tenant);
-    if (input.action !== 'opt-out' || result.status !== 'failed') {
-      return result;
-    }
-    // Same row, same Idempotency-Key. Eval waits for this second attempt.
-    const retried = await this.retryFailedJob(result.job, input.tenant);
-    return this.requeueOptOutIfNeeded(retried);
+    return this.executeClaimedJob(claimed, input.tenant);
   }
 
   /**
@@ -274,53 +264,51 @@ export class WriteQueueWorker {
       return { job: failed, status: 'failed' };
     }
 
-    const result = await this.executeClaimedJob(claimed, { tenantId: claimed.tenantId, apiKey });
-    if (claimed.action !== 'opt-out' || result.status !== 'failed') {
-      return result;
-    }
-    return this.requeueOptOutIfNeeded(result);
+    return this.executeClaimedJob(claimed, { tenantId: claimed.tenantId, apiKey });
   }
 
-  /**
-   * Re-runs a failed job on the same row so the Idempotency-Key does not change.
-   */
-  private async retryFailedJob(
+  private canBackgroundRetry(job: WriteJob, err: unknown): boolean {
+    if (job.attempts >= MAX_WRITE_QUEUE_ATTEMPTS) return false;
+    if (err instanceof UnserviceablePincodeError) return false;
+    if (err instanceof TmsApiError && !err.retryable) return false;
+    return true;
+  }
+
+  private async scheduleBackgroundRetry(job: WriteJob, message: string): Promise<WriteExecutionResult> {
+    const failed = await this.store.markFailed(job.id, message);
+    const pending = await this.store.requeueFailed(
+      job.id,
+      new Date(this.now().getTime() + WRITE_RETRY_DELAY_MS),
+    );
+    return { job: pending ?? failed, status: 'failed' };
+  }
+
+  private async reconcileAppliedWrite(
     job: WriteJob,
     tenant: TenantContext,
-  ): Promise<WriteExecutionResult> {
-    const requeued = await this.store.requeueFailed(job.id, this.now());
-    if (!requeued) {
-      const current = await this.store.findByIdempotencyKey(job.tenantId, job.idempotencyKey);
-      if (current?.status === 'succeeded') {
-        return { job: current, status: 'succeeded' };
-      }
-      return { job: current ?? job, status: 'failed' };
+  ): Promise<WriteExecutionResult | null> {
+    try {
+      const shipment = await this.client.getShipment(tenant, job.awb);
+      if (!didWriteApplyToShipment(job.action, job.payload, shipment)) return null;
+      const reconciled = await this.store.markSucceeded(job.id, {
+        reconciledFromShipment: true,
+        shipmentStatus: shipment.status,
+      });
+      return { job: reconciled, status: 'succeeded', reconciledFromShipment: true };
+    } catch {
+      return null;
     }
-    const claimed = await this.store.claimJobById(requeued.id, this.workerId);
-    if (!claimed) {
-      return { job: requeued, status: 'failed' };
-    }
-    return this.executeClaimedJob(claimed, tenant);
-  }
-
-  private async requeueOptOutIfNeeded(result: WriteExecutionResult): Promise<WriteExecutionResult> {
-    if (result.status !== 'failed' || result.job.action !== 'opt-out') {
-      return result;
-    }
-    if (result.job.attempts >= OPT_OUT_QUEUE_ATTEMPTS) {
-      return result;
-    }
-    const pending = await this.store.requeueFailed(
-      result.job.id,
-      new Date(this.now().getTime() + OPT_OUT_RETRY_DELAY_MS),
-    );
-    return { job: pending ?? result.job, status: 'failed' };
   }
 
   private async executeClaimedJob(
     job: WriteJob,
     tenant: TenantContext,
   ): Promise<WriteExecutionResult> {
+    if (job.attempts > 1) {
+      const alreadyApplied = await this.reconcileAppliedWrite(job, tenant);
+      if (alreadyApplied) return alreadyApplied;
+    }
+
     // Pre-write pincode serviceability guard for address updates.
     if (job.action === 'address') {
       const addr = job.payload as AddressWritePayload;
@@ -333,6 +321,9 @@ export class WriteQueueWorker {
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
+        if (this.canBackgroundRetry(job, err)) {
+          return this.scheduleBackgroundRetry(job, `Pre-write pincode check failed: ${message}`);
+        }
         const failed = await this.store.markFailed(job.id, `Pre-write pincode check failed: ${message}`);
         return { job: failed, status: 'failed' };
       }
@@ -352,21 +343,14 @@ export class WriteQueueWorker {
       // Rule #7: When write retries run out (or response was lost), read GET /v1/shipments/{awb}
       // to check whether the write actually applied before marking it failed.
       if (err instanceof TmsApiError && err.retryable) {
-        try {
-          const shipment = await this.client.getShipment(tenant, job.awb);
-          if (didWriteApplyToShipment(job.action, job.payload, shipment)) {
-            const reconciled = await this.store.markSucceeded(job.id, {
-              reconciledFromShipment: true,
-              shipmentStatus: shipment.status,
-            });
-            return { job: reconciled, status: 'succeeded', reconciledFromShipment: true };
-          }
-        } catch {
-          // Fall through to markFailed with the original write error.
-        }
+        const alreadyApplied = await this.reconcileAppliedWrite(job, tenant);
+        if (alreadyApplied) return alreadyApplied;
       }
 
       const message = err instanceof Error ? err.message : String(err);
+      if (this.canBackgroundRetry(job, err)) {
+        return this.scheduleBackgroundRetry(job, message);
+      }
       const failed = await this.store.markFailed(job.id, message);
       return { job: failed, status: 'failed' };
     }

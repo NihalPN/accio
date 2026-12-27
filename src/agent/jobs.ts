@@ -3,6 +3,26 @@ import type { Outcome, SupportedLanguage, TenantContext } from '@/core/types';
 import type { StoredNdrEvent, StoredShipment } from './db-store';
 import { normalizeLanguage, reminderMessage } from './language';
 import { maskPii, safeLog } from './pii';
+import { maybePlaceVoiceCall, type VoiceCallResult } from './voice';
+
+export const AUTO_START_MAX_PER_TICK = 80;
+export const TICK_INTERVAL_MS = 10_000;
+export const CONTACT_WINDOW_MS = 30 * 60 * 1000;
+
+export function resolveAutoStartCap(raw?: string): number {
+  const parsed = Number(raw ?? String(AUTO_START_MAX_PER_TICK));
+  if (!Number.isFinite(parsed) || parsed <= 0) return AUTO_START_MAX_PER_TICK;
+  return Math.min(200, Math.floor(parsed));
+}
+
+export function maxContactsInWindow(
+  windowMs = CONTACT_WINDOW_MS,
+  tickIntervalMs = TICK_INTERVAL_MS,
+  maxPerTick = AUTO_START_MAX_PER_TICK,
+): number {
+  if (tickIntervalMs <= 0 || maxPerTick <= 0 || windowMs <= 0) return 0;
+  return Math.floor(windowMs / tickIntervalMs) * maxPerTick;
+}
 
 export interface JobsStore {
   listOpenNdrsWithoutConversation(tenantId: string, limit?: number): Promise<StoredNdrEvent[]>;
@@ -69,13 +89,20 @@ export async function processSingleRemindersAndHandoffs(
   opts: {
     reminderAfterMinutes?: number;
     handoffAfterMinutes?: number;
+    placeVoiceCall?: (input: {
+      phone: string | null | undefined;
+      optedOut: boolean;
+      awb: string;
+    }) => Promise<VoiceCallResult>;
   } = {},
-): Promise<{ remindersSent: number; handedToOps: number }> {
+): Promise<{ remindersSent: number; handedToOps: number; voiceCalls: number }> {
   const reminderAfterMinutes = opts.reminderAfterMinutes ?? Number(process.env.REMINDER_AFTER_MINUTES ?? '15');
   const handoffAfterMinutes = opts.handoffAfterMinutes ?? Number(process.env.HANDOFF_AFTER_MINUTES ?? '30');
 
   let remindersSent = 0;
   let handedToOps = 0;
+  let voiceCalls = 0;
+  const placeVoiceCall = opts.placeVoiceCall ?? maybePlaceVoiceCall;
 
   const dueForReminder = await deps.store.listConversationsNeedingReminder(
     tenant.tenantId,
@@ -130,6 +157,37 @@ export async function processSingleRemindersAndHandoffs(
   for (const conv of dueForHandoff) {
     if (conv.humanTakeover) continue;
 
+    const shipment = await deps.store.getShipment(tenant.tenantId, conv.awb);
+    const optedOut = shipment?.customerPhone
+      ? await deps.conversations.isOptedOut(tenant.tenantId, shipment.customerPhone)
+      : false;
+    try {
+      const voice = await placeVoiceCall({
+        phone: shipment?.customerPhone,
+        optedOut,
+        awb: conv.awb,
+      });
+      if (voice === 'placed') voiceCalls++;
+      await deps.timeline.appendEvent({
+        tenantId: tenant.tenantId,
+        awb: conv.awb,
+        ndrId: conv.ndrId,
+        eventType: voice === 'placed' ? 'VOICE_CALL_PLACED' : voice === 'failed' ? 'VOICE_CALL_FAILED' : 'VOICE_CALL_SKIPPED',
+        summary:
+          voice === 'placed'
+            ? 'Voice call placed after unanswered reminder'
+            : voice === 'failed'
+              ? 'Voice call failed after unanswered reminder; chat handoff continues'
+              : 'Voice call skipped after unanswered reminder',
+        metadata: { conversationId: conv.id, voice },
+      });
+    } catch (err) {
+      safeLog('warn', 'Voice call failed; continuing handoff', {
+        awb: conv.awb,
+        error: err instanceof Error ? err.message.replace(/\+?\d[\d\s-]{8,}\d/g, '[PHONE]') : 'voice call failed',
+      });
+    }
+
     const outcome: Outcome = {
       action: 'no_reply',
       expected_behaviour: 'one reminder, then hand to ops',
@@ -146,5 +204,5 @@ export async function processSingleRemindersAndHandoffs(
     handedToOps++;
   }
 
-  return { remindersSent, handedToOps };
+  return { remindersSent, handedToOps, voiceCalls };
 }

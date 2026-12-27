@@ -307,7 +307,7 @@ describe('TMS client, write queue, poller, and multi-tenant isolation', () => {
     expect(fake.getTenant(tenantA.apiKey).shipments.get('AWB1')?.payment_mode).toBe('PREPAID');
   });
 
-  it('retries a failed opt-out on the same idempotency key and leaves it queued if still failing', async () => {
+  it('retries a failed write in the background on the same key and does not report success early', async () => {
     const fake = new FakeTms();
     fake.seedTenant(tenantA.apiKey, [makeNdr('NDR1', 'AWB1'), makeNdr('NDR2', 'AWB2', '9000000002')]);
     fake.queueFault({ kind: '500', matchPath: '/opt-out' });
@@ -320,9 +320,10 @@ describe('TMS client, write queue, poller, and multi-tenant isolation', () => {
     });
     const store = new InMemoryWriteQueueStore();
     store.setTenantApiKey(tenantA.tenantId, tenantA.apiKey);
-    const worker = new WriteQueueWorker(store, client, { now: () => tuesdayIst });
+    let now = tuesdayIst;
+    const worker = new WriteQueueWorker(store, client, { now: () => now });
 
-    const recovered = await worker.enqueueAndWait({
+    const first = await worker.enqueueAndWait({
       tenant: tenantA,
       ndrId: 'NDR1',
       awb: 'AWB1',
@@ -330,33 +331,35 @@ describe('TMS client, write queue, poller, and multi-tenant isolation', () => {
       payload: {},
     });
 
+    expect(first.status).toBe('failed');
+    expect(first.job.status).toBe('pending');
+    expect(fake.getTenant(tenantA.apiKey).shipments.get('AWB1')?.opted_out).toBe(false);
+
+    now = new Date(tuesdayIst.getTime() + 20_000);
+    const retried = await worker.processNext();
     const writes = fake.requestLog.filter((r) => r.method === 'POST' && r.path.includes('/opt-out'));
-    expect(recovered.status).toBe('succeeded');
+    expect(retried?.status).toBe('succeeded');
     expect(writes).toHaveLength(2);
-    expect(writes[0].idempotencyKey).toBeTruthy();
     expect(writes[0].idempotencyKey).toBe(writes[1].idempotencyKey);
     expect(fake.getTenant(tenantA.apiKey).shipments.get('AWB1')?.opted_out).toBe(true);
 
-    fake.queueFault({ kind: '500', matchPath: '/opt-out' });
-    fake.queueFault({ kind: '500', matchPath: '/opt-out' });
-    const stillDown = await worker.enqueueAndWait({
+    fake.queueFault({ kind: '500', matchPath: '/reattempt' });
+    const date = '2026-12-23';
+    const failedReattempt = await worker.enqueueAndWait({
       tenant: tenantA,
       ndrId: 'NDR2',
       awb: 'AWB2',
-      action: 'opt-out',
-      payload: {},
+      action: 'reattempt',
+      payload: { date, slot: 'morning' },
     });
-    expect(stillDown.status).toBe('failed');
-    expect(stillDown.job.status).toBe('pending');
-    expect(stillDown.job.idempotencyKey).toBeTruthy();
-    const again = await worker.enqueueAndWait({
-      tenant: tenantA,
-      ndrId: 'NDR2',
-      awb: 'AWB2',
-      action: 'opt-out',
-      payload: {},
-    });
-    expect(again.job.id).toBe(stillDown.job.id);
-    expect(again.job.idempotencyKey).toBe(stillDown.job.idempotencyKey);
+    expect(failedReattempt.status).toBe('failed');
+    fake.getTenant(tenantA.apiKey).shipments.get('AWB2')!.next_attempt = { date, slot: 'morning' };
+    const postsBefore = fake.requestLog.filter((r) => r.method === 'POST' && r.path.includes('/reattempt')).length;
+    now = new Date(now.getTime() + 20_000);
+    const reconciled = await worker.processNext();
+    const postsAfter = fake.requestLog.filter((r) => r.method === 'POST' && r.path.includes('/reattempt')).length;
+    expect(reconciled?.status).toBe('succeeded');
+    expect(reconciled?.reconciledFromShipment).toBe(true);
+    expect(postsAfter).toBe(postsBefore);
   });
 });

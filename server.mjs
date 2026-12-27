@@ -14,7 +14,11 @@ if (!process.env.INTERNAL_TICK_SECRET) {
 const app = next({ dev });
 const handle = app.getRequestHandler();
 
+let tickInFlight = false;
+
 async function runTick({ recover = false, poll = false } = {}) {
+  if (tickInFlight) return;
+  tickInFlight = true;
   try {
     await fetch(`http://127.0.0.1:${port}/api/agent/tick`, {
       method: 'POST',
@@ -26,6 +30,8 @@ async function runTick({ recover = false, poll = false } = {}) {
     });
   } catch (err) {
     console.warn('Background tick warning:', err instanceof Error ? err.message : String(err));
+  } finally {
+    tickInFlight = false;
   }
 }
 

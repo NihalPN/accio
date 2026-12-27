@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { ensureTenantForApiKey, getAgentRuntime } from '@/agent/db-store';
-import { processSingleRemindersAndHandoffs, startChatsForOpenNdrs } from '@/agent/jobs';
+import { processSingleRemindersAndHandoffs, resolveAutoStartCap, startChatsForOpenNdrs } from '@/agent/jobs';
 import { safeLog } from '@/agent/pii';
 import { createConversationAgent } from '@/agent/service';
+import { withTickLock } from '@/agent/tick-lock';
 
 export const dynamic = 'force-dynamic';
 
@@ -33,6 +34,14 @@ export async function POST(req: Request) {
     body = {};
   }
 
+  const locked = await withTickLock(() => runAgentTick(body));
+  if (locked.skipped) {
+    return NextResponse.json({ ok: true, skipped: true });
+  }
+  return locked.value;
+}
+
+async function runAgentTick(body: { recover?: boolean; poll?: boolean }) {
   const runtime = getAgentRuntime();
   let recovered = 0;
   let drained = 0;
@@ -51,14 +60,14 @@ export async function POST(req: Request) {
       const res = await runtime.writeWorker.processNext();
       if (!res) break;
       drained++;
-      if (res.job.action === 'opt-out' && res.status === 'succeeded') {
+      if (res.status === 'succeeded' && res.job.attempts > 1) {
         await runtime.timeline.appendEvent({
           tenantId: res.job.tenantId,
           awb: res.job.awb,
           ndrId: res.job.ndrId,
-          eventType: 'OPT_OUT_TMS_SUCCEEDED',
-          summary: 'TMS opt-out write succeeded on retry.',
-          metadata: { writeStatus: 'succeeded' },
+          eventType: res.job.action === 'opt-out' ? 'OPT_OUT_TMS_SUCCEEDED' : 'TMS_WRITE_RETRY_SUCCEEDED',
+          summary: 'TMS write succeeded on background retry.',
+          metadata: { writeStatus: 'succeeded', action: res.job.action },
         });
       }
     }
@@ -79,8 +88,7 @@ export async function POST(req: Request) {
 
         const autoStartEnabled = process.env.AUTO_START_CHATS === 'true';
         if (autoStartEnabled) {
-          const rawLimit = Number(process.env.AUTO_START_MAX_PER_TICK ?? '5');
-          const cap = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(20, Math.floor(rawLimit)) : 5;
+          const cap = resolveAutoStartCap(process.env.AUTO_START_MAX_PER_TICK);
           startedConversations = await startChatsForOpenNdrs(
             tenant,
             {

@@ -28,7 +28,16 @@ import {
   parseAddressReply,
   type ParsedAddressFields,
 } from './address-parser';
+import {
+  actionBlockedReply,
+  applyBrandTone,
+  clampLanguage,
+  isActionAllowed,
+  resolveBrandPolicy,
+  type BrandWriteAction,
+} from './brand-policy';
 import { classifyMessage, isStopMessage } from './classifier';
+import { NdrNotFoundError } from './errors';
 import type { StoredNdrEvent, StoredShipment } from './db-store';
 import {
   abuseClose,
@@ -182,7 +191,7 @@ export class ConversationAgent implements AgentRunner {
     if (!ndr || !shipment) {
       const remoteNdrs = await this.store.listNdrsByAwb(tenant, awb);
       if (remoteNdrs.length === 0) {
-        throw new Error(`No NDR found for AWB ${awb}`);
+        throw new NdrNotFoundError(awb);
       }
       for (const evt of remoteNdrs) {
         await this.store.ingestNdrEvent(tenant.tenantId, evt);
@@ -229,16 +238,23 @@ export class ConversationAgent implements AgentRunner {
       }
     }
 
-    const lang: SupportedLanguage = normalizeLanguage(shipment.preferredLanguage) ?? 'en';
+    const policy = resolveBrandPolicy(shipment.brand);
+    const lang: SupportedLanguage = clampLanguage(
+      policy,
+      normalizeLanguage(shipment.preferredLanguage) ?? 'en',
+    );
     await this.store.setLanguage(tenant.tenantId, conv.id, lang);
 
-    const text = openingMessage(lang, {
-      awb,
-      brand: shipment.brand,
-      reasonCode: ndr.reasonCode,
-      codAmount: shipment.codAmount,
-      paymentMode: shipment.paymentMode,
-    });
+    const text = applyBrandTone(
+      openingMessage(lang, {
+        awb,
+        brand: shipment.brand,
+        reasonCode: ndr.reasonCode,
+        codAmount: shipment.codAmount,
+        paymentMode: shipment.paymentMode,
+      }),
+      policy.tone,
+    );
 
     await this.conversations.appendMessage({
       tenantId: tenant.tenantId,
@@ -320,9 +336,12 @@ export class ConversationAgent implements AgentRunner {
       }
     }
 
-    const currentLang: SupportedLanguage =
-      normalizeLanguage(conv.language) ?? normalizeLanguage(shipment?.preferredLanguage) ?? 'en';
-    const detectedLang = detectLanguageFromText(customerText, currentLang);
+    const policy = resolveBrandPolicy(shipment?.brand);
+    const currentLang: SupportedLanguage = clampLanguage(
+      policy,
+      normalizeLanguage(conv.language) ?? normalizeLanguage(shipment?.preferredLanguage) ?? 'en',
+    );
+    const detectedLang = clampLanguage(policy, detectLanguageFromText(customerText, currentLang));
 
     // Rule: STOP is immediate, no confirmation, no LLM call.
     if (isStopMessage(customerText)) {
@@ -338,6 +357,9 @@ export class ConversationAgent implements AgentRunner {
     // When unsure whether text contains an address, parse in code and never send to the LLM.
     const expectingAddress = draft?.kind === 'awaiting_address';
     if (looksLikeAddress(customerText, { expectingAddress })) {
+      if (!isActionAllowed(policy, 'address_update')) {
+        return this.rejectDisallowedAction(tenant, conv, detectedLang, 'address_update', piiCtx);
+      }
       return this.handleAddressText(
         tenant,
         conv,
@@ -362,7 +384,7 @@ export class ConversationAgent implements AgentRunner {
       await this.store.addLlmCost(tenant.tenantId, conv.id, classification.llmCostInr);
     }
 
-    const lang = classification.language;
+    const lang = clampLanguage(policy, classification.language);
     if (lang !== conv.language) {
       await this.store.setLanguage(tenant.tenantId, conv.id, lang);
     }
@@ -429,6 +451,9 @@ export class ConversationAgent implements AgentRunner {
       }
 
       case 'reattempt': {
+        if (!isActionAllowed(policy, 'reattempt')) {
+          return this.rejectDisallowedAction(tenant, conv, lang, 'reattempt', piiCtx);
+        }
         return this.handleReattemptIntent(
           tenant,
           conv,
@@ -442,6 +467,9 @@ export class ConversationAgent implements AgentRunner {
       }
 
       case 'address_update': {
+        if (!isActionAllowed(policy, 'address_update')) {
+          return this.rejectDisallowedAction(tenant, conv, lang, 'address_update', piiCtx);
+        }
         await this.store.setPendingState(tenant.tenantId, conv.id, 'active', {
           kind: 'awaiting_address',
         });
@@ -451,6 +479,9 @@ export class ConversationAgent implements AgentRunner {
       }
 
       case 'prepaid': {
+        if (!isActionAllowed(policy, 'prepaid')) {
+          return this.rejectDisallowedAction(tenant, conv, lang, 'prepaid', piiCtx);
+        }
         await this.store.setPendingState(tenant.tenantId, conv.id, 'awaiting_confirmation', {
           kind: 'confirm_prepaid',
         });
@@ -460,6 +491,9 @@ export class ConversationAgent implements AgentRunner {
       }
 
       case 'rto': {
+        if (!isActionAllowed(policy, 'rto')) {
+          return this.rejectDisallowedAction(tenant, conv, lang, 'rto', piiCtx);
+        }
         const reason = classification.reason ?? 'customer_requested_rto';
         await this.store.setPendingState(tenant.tenantId, conv.id, 'awaiting_confirmation', {
           kind: 'confirm_rto',
@@ -746,6 +780,19 @@ export class ConversationAgent implements AgentRunner {
     };
   }
 
+  private async rejectDisallowedAction(
+    tenant: TenantContext,
+    conv: ConversationRecord,
+    lang: SupportedLanguage,
+    action: BrandWriteAction,
+    piiCtx: PiiContext,
+  ): Promise<AgentTurnResult> {
+    await this.store.setPendingState(tenant.tenantId, conv.id, 'active', null);
+    const reply = actionBlockedReply(lang, action);
+    await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
+    return { messages: [{ text: reply }], outcome: null, tmsWriteCompleted: false };
+  }
+
   private async executeConfirmedDraft(
     tenant: TenantContext,
     conv: ConversationRecord,
@@ -753,6 +800,22 @@ export class ConversationAgent implements AgentRunner {
     lang: SupportedLanguage,
     piiCtx: PiiContext,
   ): Promise<AgentTurnResult> {
+    const shipment = await this.store.getShipment(tenant.tenantId, conv.awb);
+    const policy = resolveBrandPolicy(shipment?.brand);
+    const blocked =
+      draft.kind === 'confirm_reattempt'
+        ? 'reattempt'
+        : draft.kind === 'confirm_address'
+          ? 'address_update'
+          : draft.kind === 'confirm_prepaid'
+            ? 'prepaid'
+            : draft.kind === 'confirm_rto'
+              ? 'rto'
+              : null;
+    if (blocked && !isActionAllowed(policy, blocked)) {
+      return this.rejectDisallowedAction(tenant, conv, lang, blocked, piiCtx);
+    }
+
     if (draft.kind === 'confirm_reattempt') {
       const writeRes = await this.tmsGateway.enqueueWriteAndWait({
         tenant,

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { ensureTenantForApiKey } from '@/agent/db-store';
+import { evalStartErrorStatus } from '@/agent/errors';
 import { safeLog } from '@/agent/pii';
 import { createConversationAgent } from '@/agent/service';
 
@@ -36,6 +37,7 @@ export async function POST(req: Request) {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     safeLog('error', 'Eval startConversation failed', { awb, error: message });
-    return NextResponse.json({ error: 'Failed to start conversation' }, { status: 500 });
+    const mapped = evalStartErrorStatus(err);
+    return NextResponse.json({ error: mapped.error }, { status: mapped.status });
   }
 }

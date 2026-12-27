@@ -6,13 +6,15 @@ Dellivery NDR Rescue is one Next.js process, one Postgres database, and one LLM 
 
 `src/core/` holds shared types, outcome validation, the idempotency key, and the Postgres schema. `src/tms/` polls the TMS, limits requests, and runs the write queue. `src/agent/` classifies a turn, masks PII, and decides the reply. `src/app/api/` exposes chat, console, eval, and the internal tick. `src/app/console/` is the ops UI. `src/app/chat/` is the customer chat.
 
-The model does not call the TMS. `ConversationAgent` validates the outcome and `WriteQueueWorker` performs the write.
+The model does not call the TMS. `ConversationAgent` validates the outcome and `WriteQueueWorker` performs the write. `resolveBrandPolicy` supplies tone, allowed actions, and languages. An unknown brand gets every repair action and all four languages. STOP is not brand-gated. A disallowed action is refused in code and is not written.
+
+After the one reminder, if the customer is still silent, the tick may place one Twilio call. That path runs only when `VOICE_ENABLED=true`, only for `VOICE_ALLOWLIST`, and never for an opted-out phone. The status webhook checks `X-Twilio-Signature`. A call failure does not stop handoff. Logs do not include the phone number.
 
 ## Inbound NDR
 
 The tick calls `POST /api/agent/tick` with `x-internal-tick-secret`. If `TMS_API_KEY` is set, and the key was not created by an eval hook, the poller reads `GET /v1/ndr?status=open&page=N&per_page=50` until `next_page` is null. Insert uses `ON CONFLICT (tenant_id, ndr_id) DO NOTHING`.
 
-Chats start only when `AUTO_START_CHATS=true`. The default cap is 5 new chats per tick. The hard cap in code is 20.
+Chats start only when `AUTO_START_CHATS=true`. The default cap is 80 new chats per tick so 2,000 NDRs can be contacted inside 30 minutes. A tick lock skips a second tick while one is still running.
 
 ## A customer turn
 
@@ -26,7 +28,7 @@ A reattempt, address change, prepaid switch, or RTO is stored as a pending draft
 
 `computeIdempotencyKey` hashes tenant id, NDR id, action, and a canonical JSON payload. The HTTP client sends that header on every retry of the same call. The queue stores the key in `write_queue` with a unique constraint on `(tenant_id, idempotency_key)`.
 
-The client retries 429, 5xx, and timeouts. A 429 pauses the tenant limiter for `Retry-After`. After those retries, a lost write is checked with `GET /v1/shipments/{awb}`. If the shipment already shows the change, the job is marked succeeded. Otherwise it is marked failed and is not queued again, except opt-out. A failed opt-out is run again on the same row and the same `Idempotency-Key`. Local suppression stays on. The console shows `OPT_OUT_TMS_FAILED` until a later retry writes `OPT_OUT_TMS_SUCCEEDED`.
+The client retries 429, 5xx, and timeouts. A 429 pauses the tenant limiter for `Retry-After`. After those retries, a lost write is checked with `GET /v1/shipments/{awb}`. Success is recorded only when the POST succeeds or that GET already shows the change. A retryable failure is queued again on the same row and the same `Idempotency-Key`. The background tick checks the shipment before it POSTs again. A caller is not told the write succeeded until one of those two checks passes.
 
 Address writes call `GET /v1/pincodes/{pincode}` before the POST. A second active reattempt for the same NDR is rejected. The unique index is in `src/core/db/schema.sql`.
 

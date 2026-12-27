@@ -28,7 +28,9 @@ The app listens on `PORT`, default 3000. Open [http://localhost:3000/console](ht
 
 Set `OPS_CONSOLE_PASSWORD` before using the console. Set `EVAL_HOOKS_ENABLED=true` only when you want `POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages`. Those routes return after TMS writes finish.
 
-`AUTO_START_CHATS` defaults to false. Leave it false unless you intend to message real open NDRs.
+`AUTO_START_CHATS` defaults to false. Leave it false unless you intend to message real open NDRs. The default cap is 80 chats per tick, which covers 2,000 NDRs inside 30 minutes when ticks do not overlap.
+
+`VOICE_ENABLED` defaults to false. A voice call runs only after an unanswered reminder, only for numbers in `VOICE_ALLOWLIST`, and never for an opted-out customer. A Twilio failure does not stop the chat handoff.
 
 ## Checks
 
