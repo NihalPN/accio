@@ -89,6 +89,18 @@ export class InMemoryWriteQueueStore implements WriteQueueStore {
     return { ...job };
   }
 
+  async requeueFailed(jobId: string, nextAttemptAt: Date): Promise<WriteJob | null> {
+    const job = this.jobs.get(jobId);
+    if (!job || job.status !== 'failed') return null;
+    job.status = 'pending';
+    job.nextAttemptAt = nextAttemptAt;
+    job.lockedAt = null;
+    job.lockedBy = null;
+    job.lastError = null;
+    job.updatedAt = new Date();
+    return { ...job };
+  }
+
   async recoverInFlightJobs(): Promise<number> {
     let count = 0;
     for (const job of this.jobs.values()) {

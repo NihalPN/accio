@@ -34,6 +34,6 @@ Live TMS and live Gemini were not run against the 300 cases.
 
 `AUTO_START_CHATS` defaults to false. With it on, a tick starts at most 5 chats. That rate cannot contact 2,000 open NDRs inside 30 minutes. Polling uses only `TMS_API_KEY`.
 
-A failed write is not retried under the same idempotency key. STOP still confirms even if the opt-out write fails. Local suppression still blocks later messages.
+A failed reattempt, address, prepaid, or RTO write is not retried under the same idempotency key. A failed opt-out is retried on that same key, local suppression stays on, and the console shows the TMS failure until a later retry succeeds.
 
 A successful write does not update the shipment row. The timeline does not store the booked date, slot, or address. The console shows masked chat text, so ops do not see the new address there. `.env.example` uses Postgres port 5432. Compose publishes 5434. Contacted percent counts conversation rows, not sent agent messages.

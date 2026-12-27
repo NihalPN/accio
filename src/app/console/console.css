@@ -747,6 +747,11 @@ body {
   color: var(--ops-text-secondary);
 }
 
+.timeline-summary-failed {
+  color: var(--ops-danger, #b42318);
+  font-weight: 600;
+}
+
 /* ---------- Reply Composer ---------- */
 
 .composer {

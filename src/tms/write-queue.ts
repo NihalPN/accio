@@ -61,6 +61,11 @@ export interface WriteQueueStore {
   markSucceeded(jobId: string, response: unknown): Promise<WriteJob>;
   markFailed(jobId: string, errorMessage: string): Promise<WriteJob>;
   /**
+   * Puts a failed job back to pending without changing its idempotency key.
+   * Returns null if the job is no longer failed.
+   */
+  requeueFailed(jobId: string, nextAttemptAt: Date): Promise<WriteJob | null>;
+  /**
    * Resets jobs stuck in 'in_flight' back to 'pending' on server restart.
    * Returns the number of recovered jobs.
    */
@@ -130,6 +135,9 @@ export function didWriteApplyToShipment(
       return false;
   }
 }
+
+const OPT_OUT_QUEUE_ATTEMPTS = 3;
+const OPT_OUT_RETRY_DELAY_MS = 15_000;
 
 export interface WriteQueueWorkerOptions {
   workerId?: string;
@@ -224,7 +232,11 @@ export class WriteQueueWorker {
       return { job, status: 'succeeded' };
     }
     if (job.status === 'failed') {
-      return { job, status: 'failed' };
+      if (input.action !== 'opt-out') {
+        return { job, status: 'failed' };
+      }
+      const retried = await this.retryFailedJob(job, input.tenant);
+      return this.requeueOptOutIfNeeded(retried);
     }
 
     const claimed = await this.store.claimJobById(job.id, this.workerId);
@@ -237,7 +249,13 @@ export class WriteQueueWorker {
       throw new Error(`Write job ${job.id} is currently in flight and could not be claimed.`);
     }
 
-    return this.executeClaimedJob(claimed, input.tenant);
+    const result = await this.executeClaimedJob(claimed, input.tenant);
+    if (input.action !== 'opt-out' || result.status !== 'failed') {
+      return result;
+    }
+    // Same row, same Idempotency-Key. Eval waits for this second attempt.
+    const retried = await this.retryFailedJob(result.job, input.tenant);
+    return this.requeueOptOutIfNeeded(retried);
   }
 
   /**
@@ -256,7 +274,47 @@ export class WriteQueueWorker {
       return { job: failed, status: 'failed' };
     }
 
-    return this.executeClaimedJob(claimed, { tenantId: claimed.tenantId, apiKey });
+    const result = await this.executeClaimedJob(claimed, { tenantId: claimed.tenantId, apiKey });
+    if (claimed.action !== 'opt-out' || result.status !== 'failed') {
+      return result;
+    }
+    return this.requeueOptOutIfNeeded(result);
+  }
+
+  /**
+   * Re-runs a failed job on the same row so the Idempotency-Key does not change.
+   */
+  private async retryFailedJob(
+    job: WriteJob,
+    tenant: TenantContext,
+  ): Promise<WriteExecutionResult> {
+    const requeued = await this.store.requeueFailed(job.id, this.now());
+    if (!requeued) {
+      const current = await this.store.findByIdempotencyKey(job.tenantId, job.idempotencyKey);
+      if (current?.status === 'succeeded') {
+        return { job: current, status: 'succeeded' };
+      }
+      return { job: current ?? job, status: 'failed' };
+    }
+    const claimed = await this.store.claimJobById(requeued.id, this.workerId);
+    if (!claimed) {
+      return { job: requeued, status: 'failed' };
+    }
+    return this.executeClaimedJob(claimed, tenant);
+  }
+
+  private async requeueOptOutIfNeeded(result: WriteExecutionResult): Promise<WriteExecutionResult> {
+    if (result.status !== 'failed' || result.job.action !== 'opt-out') {
+      return result;
+    }
+    if (result.job.attempts >= OPT_OUT_QUEUE_ATTEMPTS) {
+      return result;
+    }
+    const pending = await this.store.requeueFailed(
+      result.job.id,
+      new Date(this.now().getTime() + OPT_OUT_RETRY_DELAY_MS),
+    );
+    return { job: pending ?? result.job, status: 'failed' };
   }
 
   private async executeClaimedJob(

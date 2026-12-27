@@ -684,16 +684,23 @@ export class ConversationAgent implements AgentRunner {
     const reply = optOutConfirmed(lang);
     await this.sendAgentReply(tenant.tenantId, conv.id, reply, piiCtx);
 
+    const tmsFailed = writeRes.status === 'failed';
     await this.timeline.appendEvent({
       tenantId: tenant.tenantId,
       awb: conv.awb,
       ndrId: conv.ndrId,
-      eventType: 'OPT_OUT_RECORDED',
-      summary: `Customer opted out via STOP (TMS write ${writeRes.status})`,
-      metadata: { conversationId: conv.id, writeStatus: writeRes.status },
+      eventType: tmsFailed ? 'OPT_OUT_TMS_FAILED' : 'OPT_OUT_RECORDED',
+      summary: tmsFailed
+        ? 'TMS opt-out write failed. Customer is suppressed locally. Retry is queued with the same idempotency key.'
+        : 'Customer opted out via STOP. TMS opt-out write succeeded.',
+      metadata: {
+        conversationId: conv.id,
+        writeStatus: writeRes.status,
+        retryQueued: tmsFailed,
+      },
     });
 
-    safeLog('info', 'Customer opted out', {
+    safeLog(tmsFailed ? 'error' : 'info', 'Customer opted out', {
       conversationId: conv.id,
       awb: conv.awb,
       writeStatus: writeRes.status,

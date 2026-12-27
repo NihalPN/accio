@@ -147,6 +147,22 @@ export class PostgresWriteQueueStore implements WriteQueueStore {
     return mapRowToWriteJob(res.rows[0]);
   }
 
+  async requeueFailed(jobId: string, nextAttemptAt: Date): Promise<WriteJob | null> {
+    const res = await this.pool.query(
+      `UPDATE write_queue
+       SET status = 'pending',
+           next_attempt_at = $2,
+           locked_at = NULL,
+           locked_by = NULL,
+           last_error = NULL,
+           updated_at = NOW()
+       WHERE id = $1 AND status = 'failed'
+       RETURNING *`,
+      [jobId, nextAttemptAt],
+    );
+    return res.rows[0] ? mapRowToWriteJob(res.rows[0]) : null;
+  }
+
   async recoverInFlightJobs(): Promise<number> {
     const res = await this.pool.query(
       `UPDATE write_queue

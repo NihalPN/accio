@@ -125,6 +125,15 @@ export function ConversationDetail({
           </div>
         )}
 
+        {timeline.some((ev, index) => {
+          if (ev.eventType !== 'OPT_OUT_TMS_FAILED') return false;
+          return !timeline.slice(index + 1).some((later) => later.eventType === 'OPT_OUT_TMS_SUCCEEDED');
+        }) && (
+          <div className="alert alert-warn">
+            TMS opt-out write failed. This customer stays suppressed locally. The same idempotency key is queued for retry.
+          </div>
+        )}
+
         <div className="detail-meta-grid">
           <div className="detail-meta-card">
             <div className="detail-meta-k">NDR Reason</div>
@@ -183,7 +192,9 @@ export function ConversationDetail({
                     <span className="timeline-type">{ev.eventType}</span>
                     <span className="timeline-time">{formatTime(ev.createdAt)}</span>
                   </div>
-                  <div className="timeline-summary">{ev.summary}</div>
+                  <div className={`timeline-summary${ev.eventType === 'OPT_OUT_TMS_FAILED' ? ' timeline-summary-failed' : ''}`}>
+                    {ev.summary}
+                  </div>
                 </div>
               ))
             )}

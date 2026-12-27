@@ -306,4 +306,57 @@ describe('TMS client, write queue, poller, and multi-tenant isolation', () => {
     expect(result?.status).toBe('succeeded');
     expect(fake.getTenant(tenantA.apiKey).shipments.get('AWB1')?.payment_mode).toBe('PREPAID');
   });
+
+  it('retries a failed opt-out on the same idempotency key and leaves it queued if still failing', async () => {
+    const fake = new FakeTms();
+    fake.seedTenant(tenantA.apiKey, [makeNdr('NDR1', 'AWB1'), makeNdr('NDR2', 'AWB2', '9000000002')]);
+    fake.queueFault({ kind: '500', matchPath: '/opt-out' });
+
+    const client = new TmsClient({
+      baseUrl: 'http://fake.tms',
+      fetchImpl: fake.fetch,
+      sleep: async () => {},
+      maxRetries: 0,
+    });
+    const store = new InMemoryWriteQueueStore();
+    store.setTenantApiKey(tenantA.tenantId, tenantA.apiKey);
+    const worker = new WriteQueueWorker(store, client, { now: () => tuesdayIst });
+
+    const recovered = await worker.enqueueAndWait({
+      tenant: tenantA,
+      ndrId: 'NDR1',
+      awb: 'AWB1',
+      action: 'opt-out',
+      payload: {},
+    });
+
+    const writes = fake.requestLog.filter((r) => r.method === 'POST' && r.path.includes('/opt-out'));
+    expect(recovered.status).toBe('succeeded');
+    expect(writes).toHaveLength(2);
+    expect(writes[0].idempotencyKey).toBeTruthy();
+    expect(writes[0].idempotencyKey).toBe(writes[1].idempotencyKey);
+    expect(fake.getTenant(tenantA.apiKey).shipments.get('AWB1')?.opted_out).toBe(true);
+
+    fake.queueFault({ kind: '500', matchPath: '/opt-out' });
+    fake.queueFault({ kind: '500', matchPath: '/opt-out' });
+    const stillDown = await worker.enqueueAndWait({
+      tenant: tenantA,
+      ndrId: 'NDR2',
+      awb: 'AWB2',
+      action: 'opt-out',
+      payload: {},
+    });
+    expect(stillDown.status).toBe('failed');
+    expect(stillDown.job.status).toBe('pending');
+    expect(stillDown.job.idempotencyKey).toBeTruthy();
+    const again = await worker.enqueueAndWait({
+      tenant: tenantA,
+      ndrId: 'NDR2',
+      awb: 'AWB2',
+      action: 'opt-out',
+      payload: {},
+    });
+    expect(again.job.id).toBe(stillDown.job.id);
+    expect(again.job.idempotencyKey).toBe(stillDown.job.idempotencyKey);
+  });
 });

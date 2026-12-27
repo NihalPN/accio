@@ -26,7 +26,7 @@ A reattempt, address change, prepaid switch, or RTO is stored as a pending draft
 
 `computeIdempotencyKey` hashes tenant id, NDR id, action, and a canonical JSON payload. The HTTP client sends that header on every retry of the same call. The queue stores the key in `write_queue` with a unique constraint on `(tenant_id, idempotency_key)`.
 
-The client retries 429, 5xx, and timeouts. A 429 pauses the tenant limiter for `Retry-After`. After those retries, a lost write is checked with `GET /v1/shipments/{awb}`. If the shipment already shows the change, the job is marked succeeded. Otherwise it is marked failed and is not queued again.
+The client retries 429, 5xx, and timeouts. A 429 pauses the tenant limiter for `Retry-After`. After those retries, a lost write is checked with `GET /v1/shipments/{awb}`. If the shipment already shows the change, the job is marked succeeded. Otherwise it is marked failed and is not queued again, except opt-out. A failed opt-out is run again on the same row and the same `Idempotency-Key`. Local suppression stays on. The console shows `OPT_OUT_TMS_FAILED` until a later retry writes `OPT_OUT_TMS_SUCCEEDED`.
 
 Address writes call `GET /v1/pincodes/{pincode}` before the POST. A second active reattempt for the same NDR is rejected. The unique index is in `src/core/db/schema.sql`.
 

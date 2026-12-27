@@ -51,6 +51,16 @@ export async function POST(req: Request) {
       const res = await runtime.writeWorker.processNext();
       if (!res) break;
       drained++;
+      if (res.job.action === 'opt-out' && res.status === 'succeeded') {
+        await runtime.timeline.appendEvent({
+          tenantId: res.job.tenantId,
+          awb: res.job.awb,
+          ndrId: res.job.ndrId,
+          eventType: 'OPT_OUT_TMS_SUCCEEDED',
+          summary: 'TMS opt-out write succeeded on retry.',
+          metadata: { writeStatus: 'succeeded' },
+        });
+      }
     }
 
     const defaultApiKey = process.env.TMS_API_KEY?.trim();
