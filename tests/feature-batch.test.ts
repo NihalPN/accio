@@ -46,8 +46,28 @@ describe('brand policy', () => {
     const restricted = resolveBrandPolicy('Acme Restricted');
     expect(isActionAllowed(restricted, 'prepaid')).toBe(false);
     expect(clampLanguage(restricted, 'ta')).toBe('en');
-    expect(applyBrandTone('Hi! We missed you.', 'formal')).toContain('Dear customer');
     expect(actionBlockedReply('en', 'prepaid')).toContain('not allowed');
+  });
+});
+
+describe('brand tone greetings', () => {
+  it('keeps one greeting for every tone and all four languages', () => {
+    const openings = [
+      'Hi! We could not deliver your order today. Reply STOP to opt out.',
+      'Namaste! Aapka order aaj deliver nahi ho paya. Band karne ke liye STOP likhein.',
+      'नमस्ते! आपका ऑर्डर आज डिलीवर नहीं हो पाया। रोकने के लिए STOP लिखें।',
+      'வணக்கம்! உங்கள் ஆர்டர் இன்று டெலிவரி செய்ய முடியவில்லை. நிறுத்த STOP என அனுப்பவும்.',
+    ];
+    const tones = ['friendly', 'formal', 'brief'] as const;
+    for (const tone of tones) {
+      for (const text of openings) {
+        const out = applyBrandTone(text, tone);
+        expect(out).not.toMatch(/^Dear customer,\s*(?:Hi!|Namaste!|नमस्ते!|வணக்கம்!)/);
+        expect(out).not.toMatch(/Dear customer, Dear customer/);
+        const marks = out.match(/Hi!|Namaste!|नमस्ते!|வணக்கம்!|Dear customer/g) ?? [];
+        expect(marks).toHaveLength(1);
+      }
+    }
   });
 });
 

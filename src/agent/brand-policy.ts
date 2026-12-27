@@ -48,9 +48,15 @@ export function clampLanguage(policy: BrandPolicy, language: SupportedLanguage):
   return policy.languages[0] ?? 'en';
 }
 
+const LEADING_GREETING_RE = /^(?:hi!|hello[!,.]?|namaste!|नमस्ते!|வணக்கம்!)\s*/i;
+
 export function applyBrandTone(text: string, tone: BrandTone): string {
-  if (tone === 'formal') return `Dear customer, ${text}`;
-  if (tone === 'brief') return text.replace(/\s*Reply STOP to opt out\.\s*$/i, ' Reply STOP to opt out.');
+  if (tone === 'brief') {
+    return text.replace(/\s*Reply STOP to opt out\.\s*$/i, ' Reply STOP to opt out.');
+  }
+  if (tone === 'formal' && !LEADING_GREETING_RE.test(text)) {
+    return `Dear customer, ${text}`;
+  }
   return text;
 }
 
